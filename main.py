@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from database import get_db_connection
 
-app = FastAPI(title="Fincco API", version="2.2.0")
+app = FastAPI(title="Fincco API", version="2.3.0")
 
 # Permitir conexiones desde Flutter (Android, iOS, Web y Windows)
 app.add_middleware(
@@ -30,7 +30,7 @@ DIAS_PRUEBA_GRATIS = 14
 PRECIO_PLAN_MENSUAL = 99.0
 
 
-# --- VERIFICACIÓN AUTOMÁTICA DE ESQUEMA MYSQL AL ARRANCAR ---
+# --- VERIFICACIÓN AUTOMÁTICA DE ESQUEMA E ÍNDICES AL ARRANCAR ---
 
 
 def _columna_existe(cursor, tabla: str, columna: str) -> bool:
@@ -48,13 +48,28 @@ def _columna_existe(cursor, tabla: str, columna: str) -> bool:
     return bool(fila and fila["total"] > 0)
 
 
+def _asegurar_indice(cursor, nombre_indice: str, tabla: str, columnas: str):
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS total
+        FROM INFORMATION_SCHEMA.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = %s
+          AND INDEX_NAME = %s
+        """,
+        (tabla, nombre_indice),
+    )
+    fila = cursor.fetchone()
+    if not (fila and fila["total"] > 0):
+        cursor.execute(f"CREATE INDEX {nombre_indice} ON {tabla} ({columnas})")
+
+
 def asegurar_esquema_bd():
     conn = get_db_connection()
     if not conn:
         return
     cursor = conn.cursor(dictionary=True)
     try:
-        # Columnas requeridas en cierres_diarios
         columnas_cierres = {
             "ganancia_bruta": "DECIMAL(10,2) DEFAULT 0.00",
             "efectivo_esperado": "DECIMAL(10,2) DEFAULT 0.00",
@@ -73,7 +88,6 @@ def asegurar_esquema_bd():
                 "ALTER TABLE negocios ADD COLUMN fecha_reinicio DATETIME NULL"
             )
 
-        # Columnas de suscripción y huella de equipo en negocios
         columnas_suscripcion_negocios = {
             "device_id": "VARCHAR(190) NULL",
             "plan_tipo": "VARCHAR(40) DEFAULT 'prueba_gratis'",
@@ -87,7 +101,6 @@ def asegurar_esquema_bd():
                     f"ALTER TABLE negocios ADD COLUMN {col} {definicion}"
                 )
 
-        # Tabla para evitar pruebas gratis repetidas en el mismo equipo/dispositivo
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS dispositivos_prueba (
@@ -99,7 +112,6 @@ def asegurar_esquema_bd():
             """
         )
 
-        # Tabla para códigos de invitación de un solo uso
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS codigos_invitacion (
@@ -112,7 +124,6 @@ def asegurar_esquema_bd():
             """
         )
 
-        # Tabla para llaves únicas de activación mensual (30 días) por negocio
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS llaves_activacion_pro (
@@ -127,7 +138,6 @@ def asegurar_esquema_bd():
             """
         )
 
-        # Tabla para historial de gastos al reabastecer insumos
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS historial_reabastecimientos (
@@ -144,7 +154,6 @@ def asegurar_esquema_bd():
             """
         )
 
-        # Tabla para chat en tiempo real y notificaciones con proveedores
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS mensajes_proveedores (
@@ -162,6 +171,32 @@ def asegurar_esquema_bd():
                 fecha_hora TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
+        )
+
+        # Índices de alto rendimiento para chat, notificaciones y búsqueda
+        _asegurar_indice(
+            cursor,
+            "idx_msg_hilo_id",
+            "mensajes_proveedores",
+            "proveedor_id, cliente_negocio_id, id",
+        )
+        _asegurar_indice(
+            cursor,
+            "idx_msg_dest_leido",
+            "mensajes_proveedores",
+            "destinatario_negocio_id, leido, id",
+        )
+        _asegurar_indice(
+            cursor,
+            "idx_cat_activo_raiz",
+            "catalogo_proveedores",
+            "activo, insumo_raiz, precio_unitario",
+        )
+        _asegurar_indice(
+            cursor,
+            "idx_usr_negocio",
+            "usuarios",
+            "negocio_id",
         )
 
         conn.commit()
@@ -209,7 +244,6 @@ def construir_estado_suscripcion(fila_negocio: dict) -> dict:
             fecha_fin = None
 
     if fecha_fin is None:
-        # Cuentas antiguas sin fecha configurada mantienen acceso activo hasta asignar plan
         return {
             "plan": "activo",
             "etiqueta_plan": "Plan Estándar",
@@ -423,6 +457,14 @@ class GenerarLlaveAdminRequest(BaseModel):
     negocio_id: int
 
 
+class AjustarDiasAdminRequest(BaseModel):
+    admin_usuario: str
+    admin_password: str
+    negocio_id: int
+    dias_delta: int = 0
+    expirar_ahora: bool = False
+
+
 class RecuperarMasterRequest(BaseModel):
     email: str
     clave_maestra: str
@@ -535,7 +577,7 @@ class EnviarMensajeProveedorRequest(BaseModel):
 
 @app.get("/")
 def inicio():
-    return {"estado": "ok", "sistema": "Fincco API v2.2 operando"}
+    return {"estado": "ok", "sistema": "Fincco API v2.3 operando"}
 
 
 @app.post("/login")
@@ -652,7 +694,6 @@ def registrar_usuario(datos: RegistroRequest):
                 status_code=400, detail="Este correo ya está registrado"
             )
 
-        # Validar huella única de equipo para evitar múltiples pruebas gratis de 14 días
         device_clean = (datos.device_id or "").strip()[:190]
         ya_tuvo_prueba = False
         if device_clean:
@@ -893,6 +934,311 @@ def generar_llave_unica_cliente(datos: GenerarLlaveAdminRequest):
             "negocio_nombre": neg["nombre"],
             "mensaje": "Llave única de 30 días creada correctamente",
         }
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/admin/ajustar-dias")
+def ajustar_dias_cuenta_admin(datos: AjustarDiasAdminRequest):
+    _validar_credenciales_admin(datos.admin_usuario, datos.admin_password)
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT id, nombre, plan_tipo, precio_mensual, prueba_usada, suscripcion_hasta
+            FROM negocios
+            WHERE id = %s
+            """,
+            (datos.negocio_id,),
+        )
+        neg = cursor.fetchone()
+        if not neg:
+            raise HTTPException(status_code=404, detail="Negocio no encontrado")
+
+        ahora = datetime.now()
+        if datos.expirar_ahora:
+            nueva_fecha = ahora - timedelta(seconds=1)
+            nuevo_plan = "prueba_vencida"
+            msg = f"Suscripción de {neg['nombre']} marcada como vencida (0 días)"
+        else:
+            hasta_actual = neg.get("suscripcion_hasta")
+            base_fecha = (
+                hasta_actual
+                if isinstance(hasta_actual, datetime)
+                else ahora
+            )
+            nueva_fecha = base_fecha + timedelta(days=int(datos.dias_delta))
+            if nueva_fecha <= ahora:
+                nuevo_plan = "prueba_vencida"
+            else:
+                plan_previo = (neg.get("plan_tipo") or "prueba_gratis").strip()
+                nuevo_plan = (
+                    "pro_mensual" if plan_previo == "pro_mensual" else "prueba_gratis"
+                )
+            accion = "sumaron" if datos.dias_delta >= 0 else "restaron"
+            msg = f"Se {accion} {abs(datos.dias_delta)} días a {neg['nombre']}"
+
+        cursor.execute(
+            """
+            UPDATE negocios
+            SET plan_tipo = %s, suscripcion_hasta = %s
+            WHERE id = %s
+            """,
+            (nuevo_plan, nueva_fecha, datos.negocio_id),
+        )
+        conn.commit()
+
+        estado = construir_estado_suscripcion(
+            {
+                "plan_tipo": nuevo_plan,
+                "precio_mensual": neg.get("precio_mensual") or PRECIO_PLAN_MENSUAL,
+                "prueba_usada": True,
+                "suscripcion_hasta": nueva_fecha,
+            }
+        )
+        return {"mensaje": msg, "suscripcion": estado}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.delete("/admin/cuentas/{negocio_id}")
+def eliminar_cuenta_admin(
+    negocio_id: int,
+    admin_usuario: str = Query(...),
+    admin_password: str = Query(...),
+):
+    _validar_credenciales_admin(admin_usuario, admin_password)
+    if negocio_id == 1:
+        raise HTTPException(
+            status_code=400,
+            detail="No se puede eliminar la cuenta principal del sistema (ID 1)",
+        )
+
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT id, nombre FROM negocios WHERE id = %s", (negocio_id,))
+        neg = cursor.fetchone()
+        if not neg:
+            raise HTTPException(status_code=404, detail="Cuenta no encontrada")
+
+        # Ocultar y limpiar publicaciones del proveedor asociado a esta cuenta
+        cursor.execute(
+            "SELECT id FROM proveedores WHERE negocio_id = %s", (negocio_id,)
+        )
+        provs = cursor.fetchall()
+        for p in provs:
+            cursor.execute(
+                """
+                DELETE f FROM proveedores_favoritos f
+                JOIN catalogo_proveedores c ON f.catalogo_id = c.id
+                WHERE c.proveedor_id = %s
+                """,
+                (p["id"],),
+            )
+            cursor.execute(
+                "DELETE FROM catalogo_proveedores WHERE proveedor_id = %s",
+                (p["id"],),
+            )
+        cursor.execute("DELETE FROM proveedores WHERE negocio_id = %s", (negocio_id,))
+        cursor.execute(
+            "DELETE FROM proveedores_favoritos WHERE negocio_id = %s", (negocio_id,)
+        )
+
+        # Limpiar historial operativo y financiero del negocio
+        cursor.execute(
+            """
+            DELETE FROM mensajes_proveedores
+            WHERE cliente_negocio_id = %s
+               OR remitente_negocio_id = %s
+               OR destinatario_negocio_id = %s
+            """,
+            (negocio_id, negocio_id, negocio_id),
+        )
+        cursor.execute(
+            "DELETE FROM llaves_activacion_pro WHERE negocio_id = %s", (negocio_id,)
+        )
+        cursor.execute(
+            "DELETE FROM historial_reabastecimientos WHERE negocio_id = %s",
+            (negocio_id,),
+        )
+        cursor.execute(
+            """
+            DELETE d FROM detalle_ventas_pos d
+            JOIN ventas_pos_dia v ON d.venta_id = v.id
+            WHERE v.negocio_id = %s
+            """,
+            (negocio_id,),
+        )
+        cursor.execute(
+            "DELETE FROM ventas_pos_dia WHERE negocio_id = %s", (negocio_id,)
+        )
+        cursor.execute(
+            "DELETE FROM cierres_diarios WHERE negocio_id = %s", (negocio_id,)
+        )
+        cursor.execute(
+            """
+            DELETE r FROM recetas_productos r
+            JOIN productos p ON r.producto_id = p.id
+            WHERE p.negocio_id = %s
+            """,
+            (negocio_id,),
+        )
+        cursor.execute("DELETE FROM productos WHERE negocio_id = %s", (negocio_id,))
+        cursor.execute("DELETE FROM insumos WHERE negocio_id = %s", (negocio_id,))
+        cursor.execute(
+            "UPDATE dispositivos_prueba SET primer_negocio_id = NULL WHERE primer_negocio_id = %s",
+            (negocio_id,),
+        )
+        cursor.execute("DELETE FROM usuarios WHERE negocio_id = %s", (negocio_id,))
+        cursor.execute("DELETE FROM negocios WHERE id = %s", (negocio_id,))
+
+        conn.commit()
+        return {"mensaje": f"Cuenta '{neg['nombre']}' eliminada permanentemente"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/admin/publicaciones")
+def listar_publicaciones_proveedores_admin(
+    admin_usuario: str = Query(...),
+    admin_password: str = Query(...),
+    q: str = Query(default=""),
+):
+    _validar_credenciales_admin(admin_usuario, admin_password)
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
+    cursor = conn.cursor(dictionary=True)
+    try:
+        termino = limpiar_texto(q)
+        if termino:
+            cursor.execute(
+                """
+                SELECT c.id AS catalogo_id, c.insumo_nombre, c.precio_unitario, c.unidad_medida,
+                       p.id AS proveedor_id, p.negocio_id, UPPER(p.nombre) AS proveedor_nombre,
+                       p.telefono, p.ciudad,
+                       n.plan_tipo, n.precio_mensual, n.prueba_usada, n.suscripcion_hasta
+                FROM catalogo_proveedores c
+                JOIN proveedores p ON c.proveedor_id = p.id
+                LEFT JOIN negocios n ON p.negocio_id = n.id
+                WHERE c.activo = TRUE
+                  AND (UPPER(c.insumo_nombre) LIKE %s OR UPPER(p.nombre) LIKE %s)
+                ORDER BY c.id DESC
+                """,
+                (f"%{termino}%", f"%{termino}%"),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT c.id AS catalogo_id, c.insumo_nombre, c.precio_unitario, c.unidad_medida,
+                       p.id AS proveedor_id, p.negocio_id, UPPER(p.nombre) AS proveedor_nombre,
+                       p.telefono, p.ciudad,
+                       n.plan_tipo, n.precio_mensual, n.prueba_usada, n.suscripcion_hasta
+                FROM catalogo_proveedores c
+                JOIN proveedores p ON c.proveedor_id = p.id
+                LEFT JOIN negocios n ON p.negocio_id = n.id
+                WHERE c.activo = TRUE
+                ORDER BY c.id DESC
+                """
+            )
+
+        filas = cursor.fetchall()
+        salida = []
+        for f in filas:
+            estado = construir_estado_suscripcion(f)
+            salida.append(
+                {
+                    "catalogo_id": f["catalogo_id"],
+                    "proveedor_id": f["proveedor_id"],
+                    "negocio_id": f["negocio_id"],
+                    "proveedor_nombre": f["proveedor_nombre"],
+                    "telefono": f["telefono"] or "",
+                    "ciudad": f["ciudad"] or "",
+                    "insumo_nombre": f["insumo_nombre"],
+                    "precio_unitario": float(f["precio_unitario"] or 0),
+                    "unidad_medida": f["unidad_medida"],
+                    "suscripcion_activa": estado["activa"],
+                    "dias_restantes": estado["dias_restantes"],
+                    "etiqueta_plan": estado["etiqueta_plan"],
+                }
+            )
+        # Mostrar primero las publicaciones de cuentas vencidas o sin pago
+        salida.sort(key=lambda x: (x["suscripcion_activa"], -x["catalogo_id"]))
+        return salida
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.delete("/admin/publicaciones/{catalogo_id}")
+def eliminar_publicacion_admin(
+    catalogo_id: int,
+    admin_usuario: str = Query(...),
+    admin_password: str = Query(...),
+):
+    _validar_credenciales_admin(admin_usuario, admin_password)
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT c.id, c.insumo_nombre, UPPER(p.nombre) AS proveedor_nombre
+            FROM catalogo_proveedores c
+            JOIN proveedores p ON c.proveedor_id = p.id
+            WHERE c.id = %s AND c.activo = TRUE
+            """,
+            (catalogo_id,),
+        )
+        pub = cursor.fetchone()
+        if not pub:
+            raise HTTPException(
+                status_code=404, detail="Publicación no encontrada o ya eliminada"
+            )
+
+        cursor.execute(
+            "DELETE FROM proveedores_favoritos WHERE catalogo_id = %s",
+            (catalogo_id,),
+        )
+        cursor.execute(
+            "UPDATE catalogo_proveedores SET activo = FALSE WHERE id = %s",
+            (catalogo_id,),
+        )
+        conn.commit()
+        return {
+            "mensaje": (
+                f"Publicación '{pub['insumo_nombre']}' de {pub['proveedor_nombre']} "
+                "retirada del catálogo (su cuenta sigue intacta)"
+            )
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
     finally:
         cursor.close()
         conn.close()
@@ -1785,7 +2131,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
         fecha_reinicio = neg.get("fecha_reinicio")
         suscripcion = construir_estado_suscripcion(neg)
 
-        # Ventas abiertas hoy
         cursor.execute(
             """
             SELECT COALESCE(SUM(total_venta - costo_receta_total), 0) AS neta_abierta,
@@ -1801,7 +2146,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
         ingreso_abierto = float(abierto_hoy["ingreso_abierto"] or 0)
         costo_abierto_hoy = float(abierto_hoy["costo_abierto"] or 0)
 
-        # Ganancia neta cerrada hoy
         if fecha_reinicio:
             cursor.execute(
                 """
@@ -1828,7 +2172,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
         ganado_hoy = round(neta_cerrada_hoy + neta_abierta, 2)
         ventas_hoy = round(venta_cerrada_hoy + ingreso_abierto, 2)
 
-        # Valor actual de inventario en almacén
         cursor.execute(
             """
             SELECT COALESCE(SUM(stock_actual * costo_unitario_actual), 0) AS valor_inventario
@@ -1841,7 +2184,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
             float(cursor.fetchone()["valor_inventario"] or 0), 2
         )
 
-        # Métricas de los últimos 30 días
         if fecha_reinicio:
             cursor.execute(
                 """
@@ -1872,7 +2214,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
         ingresos_30_dias = round(float(res_30["ingresos_30"] or 0) + ingreso_abierto, 2)
         perdidas_caja = round(float(res_30["perdidas_caja"] or 0), 2)
 
-        # Gastos de fabricación acumulados del mes actual (día + día)
         if fecha_reinicio:
             cursor.execute(
                 """
@@ -1928,7 +2269,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
                 }
             )
 
-        # Flujo de ventas y utilidad de los últimos 7 días para gráfica
         flujo_ventas = []
         for offset in range(6, -1, -1):
             dia_obj = date.today() - timedelta(days=offset)
@@ -1971,7 +2311,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
                 }
             )
 
-        # Productos más vendidos para gráfica de barras
         cursor.execute(
             """
             SELECT p.nombre, COALESCE(SUM(d.cantidad), 0) AS unidades
@@ -1990,7 +2329,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
             for row in cursor.fetchall()
         ]
 
-        # Actividad reciente
         cursor.execute(
             """
             SELECT CONCAT('Venta POS #', id) AS titulo,
@@ -2015,7 +2353,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
                 }
             )
 
-        # Historial de cierres diarios
         if fecha_reinicio:
             cursor.execute(
                 """
@@ -2062,7 +2399,6 @@ def obtener_resumen_ejecutivo(negocio_id: int):
             h["perdida_caja"] = float(h["perdida_caja"] or 0)
             h["apartado_sat"] = float(h["apartado_sat"] or 0)
 
-        # Platillos activos
         cursor.execute(
             """
             SELECT id, nombre, costo_calculado, precio_venta
@@ -2500,7 +2836,7 @@ def opciones_proveedor_para_insumo(negocio_id: int, nombre: str = Query(default=
         conn.close()
 
 
-# --- CHAT EN TIEMPO REAL Y NOTIFICACIONES CON PROVEEDORES ---
+# --- CHAT EN TIEMPO REAL Y NOTIFICACIONES DE ALTA VELOCIDAD ---
 
 
 @app.post("/proveedores/chat/enviar")
@@ -2514,34 +2850,31 @@ def enviar_mensaje_proveedor(datos: EnviarMensajeProveedorRequest):
         raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
     cursor = conn.cursor(dictionary=True)
     try:
+        # Consulta única para obtener datos de proveedor, cliente y remitente
         cursor.execute(
-            "SELECT id, negocio_id, UPPER(nombre) AS nombre FROM proveedores WHERE id = %s",
-            (datos.proveedor_id,),
+            """
+            SELECT p.id AS prov_id, p.negocio_id AS prov_neg_id, UPPER(p.nombre) AS prov_nombre,
+                   n.nombre AS cliente_nombre,
+                   u.nombre AS remitente_nombre
+            FROM proveedores p
+            LEFT JOIN negocios n ON n.id = %s
+            LEFT JOIN usuarios u ON u.id = %s
+            WHERE p.id = %s
+            """,
+            (datos.cliente_negocio_id, datos.remitente_usuario_id, datos.proveedor_id),
         )
-        prov = cursor.fetchone()
-        if not prov:
+        info = cursor.fetchone()
+        if not info:
             raise HTTPException(status_code=404, detail="Proveedor no encontrado")
 
-        cursor.execute(
-            "SELECT id, nombre FROM negocios WHERE id = %s",
-            (datos.cliente_negocio_id,),
-        )
-        cliente_neg = cursor.fetchone()
-        cliente_nombre = (
-            cliente_neg["nombre"]
-            if cliente_neg
-            else f"Cliente #{datos.cliente_negocio_id}"
-        )
+        cliente_nombre = info["cliente_nombre"] or f"Cliente #{datos.cliente_negocio_id}"
+        remitente_nombre = info["remitente_nombre"] or "Usuario"
+        prov_negocio_id = int(info["prov_neg_id"] or 1)
 
-        cursor.execute(
-            "SELECT nombre FROM usuarios WHERE id = %s",
-            (datos.remitente_usuario_id,),
-        )
-        rem_usr = cursor.fetchone()
-        remitente_nombre = rem_usr["nombre"] if rem_usr else "Usuario"
-
-        prov_negocio_id = int(prov["negocio_id"] or 1)
-        if datos.remitente_negocio_id == prov_negocio_id and prov_negocio_id != datos.cliente_negocio_id:
+        if (
+            datos.remitente_negocio_id == prov_negocio_id
+            and prov_negocio_id != datos.cliente_negocio_id
+        ):
             destinatario_negocio_id = datos.cliente_negocio_id
         else:
             destinatario_negocio_id = prov_negocio_id
@@ -2556,7 +2889,7 @@ def enviar_mensaje_proveedor(datos: EnviarMensajeProveedorRequest):
             """,
             (
                 datos.proveedor_id,
-                prov["nombre"],
+                info["prov_nombre"],
                 datos.cliente_negocio_id,
                 cliente_nombre,
                 datos.remitente_usuario_id,
@@ -2566,10 +2899,22 @@ def enviar_mensaje_proveedor(datos: EnviarMensajeProveedorRequest):
                 texto,
             ),
         )
+        nuevo_id = cursor.lastrowid
         conn.commit()
+
+        hora_actual = datetime.now().strftime("%d/%m %H:%M")
         return {
-            "id": cursor.lastrowid,
-            "mensaje": "Mensaje enviado",
+            "id": nuevo_id,
+            "proveedor_id": datos.proveedor_id,
+            "proveedor_nombre": info["prov_nombre"],
+            "cliente_negocio_id": datos.cliente_negocio_id,
+            "cliente_nombre": cliente_nombre,
+            "remitente_usuario_id": datos.remitente_usuario_id,
+            "remitente_negocio_id": datos.remitente_negocio_id,
+            "remitente_nombre": remitente_nombre,
+            "mensaje": texto,
+            "leido": False,
+            "hora": hora_actual,
         }
     except HTTPException:
         conn.rollback()
@@ -2587,13 +2932,51 @@ def obtener_historial_chat_proveedor(
     proveedor_id: int,
     cliente_negocio_id: int,
     lector_negocio_id: int = Query(default=0),
+    after_id: int = Query(default=0),
 ):
     conn = get_db_connection()
     if not conn:
         raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
     cursor = conn.cursor(dictionary=True)
     try:
-        if lector_negocio_id > 0:
+        if after_id > 0:
+            cursor.execute(
+                """
+                SELECT id, proveedor_id, proveedor_nombre, cliente_negocio_id, cliente_nombre,
+                       remitente_usuario_id, remitente_negocio_id, remitente_nombre,
+                       destinatario_negocio_id, mensaje, leido,
+                       DATE_FORMAT(fecha_hora, '%d/%m %H:%i') AS hora
+                FROM mensajes_proveedores
+                WHERE proveedor_id = %s AND cliente_negocio_id = %s AND id > %s
+                ORDER BY id ASC
+                LIMIT 100
+                """,
+                (proveedor_id, cliente_negocio_id, after_id),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT id, proveedor_id, proveedor_nombre, cliente_negocio_id, cliente_nombre,
+                       remitente_usuario_id, remitente_negocio_id, remitente_nombre,
+                       destinatario_negocio_id, mensaje, leido,
+                       DATE_FORMAT(fecha_hora, '%d/%m %H:%i') AS hora
+                FROM mensajes_proveedores
+                WHERE proveedor_id = %s AND cliente_negocio_id = %s
+                ORDER BY id ASC
+                LIMIT 200
+                """,
+                (proveedor_id, cliente_negocio_id),
+            )
+
+        mensajes = cursor.fetchall()
+
+        # Solo ejecutar UPDATE + COMMIT si realmente llegaron mensajes sin leer para este lector
+        hay_no_leidos = lector_negocio_id > 0 and any(
+            not bool(m["leido"])
+            and int(m.get("destinatario_negocio_id") or 0) == lector_negocio_id
+            for m in mensajes
+        )
+        if hay_no_leidos:
             cursor.execute(
                 """
                 UPDATE mensajes_proveedores
@@ -2607,22 +2990,60 @@ def obtener_historial_chat_proveedor(
             )
             conn.commit()
 
-        cursor.execute(
-            """
-            SELECT id, proveedor_id, proveedor_nombre, cliente_negocio_id, cliente_nombre,
-                   remitente_usuario_id, remitente_negocio_id, remitente_nombre,
-                   mensaje, leido, DATE_FORMAT(fecha_hora, '%d/%m %H:%i') AS hora
-            FROM mensajes_proveedores
-            WHERE proveedor_id = %s AND cliente_negocio_id = %s
-            ORDER BY id ASC
-            LIMIT 200
-            """,
-            (proveedor_id, cliente_negocio_id),
-        )
-        mensajes = cursor.fetchall()
         for m in mensajes:
-            m["leido"] = bool(m["leido"])
+            m["leido"] = True if hay_no_leidos else bool(m["leido"])
         return mensajes
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _consultar_conversaciones_rapido(cursor, negocio_id: int) -> list:
+    cursor.execute(
+        """
+        SELECT t.proveedor_id,
+               ult.proveedor_nombre,
+               t.cliente_negocio_id,
+               ult.cliente_nombre,
+               t.ultimo_id,
+               t.no_leidos,
+               ult.mensaje AS ultimo_mensaje,
+               DATE_FORMAT(ult.fecha_hora, '%d/%m %H:%i') AS ultima_hora
+        FROM (
+            SELECT m.proveedor_id,
+                   m.cliente_negocio_id,
+                   MAX(m.id) AS ultimo_id,
+                   SUM(CASE WHEN m.destinatario_negocio_id = %s AND m.leido = FALSE THEN 1 ELSE 0 END) AS no_leidos
+            FROM mensajes_proveedores m
+            LEFT JOIN proveedores p ON m.proveedor_id = p.id
+            WHERE m.cliente_negocio_id = %s OR p.negocio_id = %s
+            GROUP BY m.proveedor_id, m.cliente_negocio_id
+        ) t
+        JOIN mensajes_proveedores ult ON ult.id = t.ultimo_id
+        ORDER BY t.ultimo_id DESC
+        """,
+        (negocio_id, negocio_id, negocio_id),
+    )
+    hilos = cursor.fetchall()
+    for h in hilos:
+        h["no_leidos"] = int(h["no_leidos"] or 0)
+        h["es_soy_proveedor"] = int(h["cliente_negocio_id"]) != int(negocio_id)
+    return hilos
+
+
+@app.get("/proveedores/bandeja/{negocio_id}")
+def obtener_bandeja_completa(negocio_id: int):
+    conn = get_db_connection()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
+    cursor = conn.cursor(dictionary=True)
+    try:
+        hilos = _consultar_conversaciones_rapido(cursor, negocio_id)
+        total_no_leidos = sum(h["no_leidos"] for h in hilos)
+        return {
+            "total_no_leidos": total_no_leidos,
+            "conversaciones": hilos,
+        }
     finally:
         cursor.close()
         conn.close()
@@ -2635,35 +3056,7 @@ def listar_conversaciones_proveedor(negocio_id: int):
         raise HTTPException(status_code=500, detail="Sin conexión a la base de datos")
     cursor = conn.cursor(dictionary=True)
     try:
-        cursor.execute(
-            """
-            SELECT m.proveedor_id, m.proveedor_nombre, m.cliente_negocio_id, m.cliente_nombre,
-                   MAX(m.id) AS ultimo_id,
-                   SUM(CASE WHEN m.destinatario_negocio_id = %s AND m.leido = FALSE THEN 1 ELSE 0 END) AS no_leidos
-            FROM mensajes_proveedores m
-            LEFT JOIN proveedores p ON m.proveedor_id = p.id
-            WHERE m.cliente_negocio_id = %s OR p.negocio_id = %s
-            GROUP BY m.proveedor_id, m.proveedor_nombre, m.cliente_negocio_id, m.cliente_nombre
-            ORDER BY ultimo_id DESC
-            """,
-            (negocio_id, negocio_id, negocio_id),
-        )
-        hilos = cursor.fetchall()
-        for h in hilos:
-            cursor.execute(
-                """
-                SELECT mensaje, DATE_FORMAT(fecha_hora, '%d/%m %H:%i') AS hora
-                FROM mensajes_proveedores
-                WHERE id = %s
-                """,
-                (h["ultimo_id"],),
-            )
-            ult = cursor.fetchone()
-            h["ultimo_mensaje"] = ult["mensaje"] if ult else ""
-            h["ultima_hora"] = ult["hora"] if ult else ""
-            h["no_leidos"] = int(h["no_leidos"] or 0)
-            h["es_soy_proveedor"] = h["cliente_negocio_id"] != negocio_id
-        return hilos
+        return _consultar_conversaciones_rapido(cursor, negocio_id)
     finally:
         cursor.close()
         conn.close()
