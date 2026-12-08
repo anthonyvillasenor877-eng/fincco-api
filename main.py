@@ -676,11 +676,17 @@ class RegistroRequest(BaseModel):
 
 
 class ActualizarPerfilRequest(BaseModel):
+    negocio_id: Optional[int] = None
+    usuario_id: Optional[int] = None
+    nombre: Optional[str] = None
     nombre_negocio: Optional[str] = None
     telefono: str = ""
     direccion: str = ""
-    tipo_cuenta: str = "comercio"
-    envio_domicilio: bool = False
+    ciudad: Optional[str] = ""
+    tipo_cuenta: Optional[str] = None
+    es_proveedor: Optional[bool] = None
+    envio_domicilio: Optional[bool] = None
+    ofrece_domicilio: Optional[bool] = None
 
 
 class ActivarSuscripcionRequest(BaseModel):
@@ -945,6 +951,8 @@ def iniciar_sesion(datos: LoginRequest):
         suscripcion = construir_estado_suscripcion(usuario)
         usuario["status"] = "ok"
         usuario["envio_domicilio"] = bool(usuario.get("envio_domicilio"))
+        usuario["ofrece_domicilio"] = usuario["envio_domicilio"]
+        usuario["es_proveedor"] = (usuario.get("tipo_cuenta") or "").strip().lower() == "proveedor"
         usuario["calificacion_promedio"] = float(usuario.get("calificacion_promedio") or 0)
         usuario["total_resenas"] = int(usuario.get("total_resenas") or 0)
         usuario["suscripcion"] = suscripcion
@@ -1097,9 +1105,11 @@ def registrar_usuario(datos: RegistroRequest):
             "rol": "dueno",
             "nombre_negocio": nombre_neg,
             "tipo_cuenta": tipo_cta,
+            "es_proveedor": tipo_cta == "proveedor",
             "telefono": tel_clean,
             "direccion": dir_clean,
             "envio_domicilio": False,
+            "ofrece_domicilio": False,
             "suscripcion": suscripcion,
             "dias_prueba_restantes": suscripcion["dias_restantes"],
         }
@@ -1123,23 +1133,29 @@ def obtener_perfil_negocio(negocio_id: int):
     try:
         cursor.execute(
             """
-            SELECT id AS negocio_id,
-                   nombre AS nombre_negocio,
-                   COALESCE(tipo_cuenta, 'comercio') AS tipo_cuenta,
-                   COALESCE(telefono, '') AS telefono,
-                   COALESCE(direccion, '') AS direccion,
-                   COALESCE(envio_domicilio, FALSE) AS envio_domicilio,
-                   COALESCE(calificacion_promedio, 0) AS calificacion_promedio,
-                   COALESCE(total_resenas, 0) AS total_resenas
-            FROM negocios
-            WHERE id = %s
+            SELECT n.id AS negocio_id,
+                   n.nombre AS nombre_negocio,
+                   COALESCE(n.tipo_cuenta, 'comercio') AS tipo_cuenta,
+                   COALESCE(n.telefono, '') AS telefono,
+                   COALESCE(n.direccion, '') AS direccion,
+                   COALESCE(n.envio_domicilio, FALSE) AS envio_domicilio,
+                   COALESCE(n.calificacion_promedio, 0) AS calificacion_promedio,
+                   COALESCE(n.total_resenas, 0) AS total_resenas,
+                   (SELECT u.nombre FROM usuarios u WHERE u.negocio_id = n.id ORDER BY u.id ASC LIMIT 1) AS nombre_usuario
+            FROM negocios n
+            WHERE n.id = %s
             """,
             (negocio_id,),
         )
         perfil = cursor.fetchone()
         if not perfil:
             raise HTTPException(status_code=404, detail="Perfil no encontrado")
-        perfil["envio_domicilio"] = bool(perfil["envio_domicilio"])
+        envio_bool = bool(perfil["envio_domicilio"])
+        es_prov = (perfil.get("tipo_cuenta") or "").strip().lower() == "proveedor"
+        perfil["envio_domicilio"] = envio_bool
+        perfil["ofrece_domicilio"] = envio_bool
+        perfil["es_proveedor"] = es_prov
+        perfil["ciudad"] = perfil.get("direccion") or ""
         perfil["calificacion_promedio"] = float(perfil["calificacion_promedio"] or 0)
         perfil["total_resenas"] = int(perfil["total_resenas"] or 0)
         return perfil
@@ -1156,7 +1172,14 @@ def actualizar_perfil_negocio(negocio_id: int, datos: ActualizarPerfilRequest):
     cursor = conn.cursor(dictionary=True)
     try:
         cursor.execute(
-            "SELECT id, nombre FROM negocios WHERE id = %s", (negocio_id,)
+            """
+            SELECT id, nombre,
+                   COALESCE(tipo_cuenta, 'comercio') AS tipo_cuenta,
+                   COALESCE(envio_domicilio, FALSE) AS envio_domicilio
+            FROM negocios
+            WHERE id = %s
+            """,
+            (negocio_id,),
         )
         neg = cursor.fetchone()
         if not neg:
@@ -1167,14 +1190,28 @@ def actualizar_perfil_negocio(negocio_id: int, datos: ActualizarPerfilRequest):
             if (datos.nombre_negocio and datos.nombre_negocio.strip())
             else neg["nombre"]
         )
-        tipo_cta = (
-            "proveedor"
-            if datos.tipo_cuenta.strip().lower() == "proveedor"
-            else "comercio"
-        )
+
+        if datos.es_proveedor is not None:
+            tipo_cta = "proveedor" if datos.es_proveedor else "comercio"
+        elif datos.tipo_cuenta is not None:
+            tipo_cta = (
+                "proveedor"
+                if datos.tipo_cuenta.strip().lower() == "proveedor"
+                else "comercio"
+            )
+        else:
+            tipo_cta = (neg.get("tipo_cuenta") or "comercio").strip().lower()
+
+        if datos.ofrece_domicilio is not None:
+            envio_bool = bool(datos.ofrece_domicilio)
+        elif datos.envio_domicilio is not None:
+            envio_bool = bool(datos.envio_domicilio)
+        else:
+            envio_bool = bool(neg.get("envio_domicilio"))
+
         tel_clean = datos.telefono.strip()
-        dir_clean = datos.direccion.strip()
-        envio_bool = bool(datos.envio_domicilio)
+        dir_clean = datos.direccion.strip() or (datos.ciudad or "").strip()
+        ciudad_clean = (datos.ciudad or "").strip() or dir_clean
 
         cursor.execute(
             """
@@ -1188,6 +1225,24 @@ def actualizar_perfil_negocio(negocio_id: int, datos: ActualizarPerfilRequest):
             """,
             (nombre_final, tipo_cta, tel_clean, dir_clean, envio_bool, negocio_id),
         )
+
+        if datos.nombre and datos.nombre.strip():
+            if datos.usuario_id is not None:
+                cursor.execute(
+                    "UPDATE usuarios SET nombre = %s WHERE id = %s AND negocio_id = %s",
+                    (datos.nombre.strip(), datos.usuario_id, negocio_id),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE usuarios
+                    SET nombre = %s
+                    WHERE negocio_id = %s
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (datos.nombre.strip(), negocio_id),
+                )
 
         # Sincronizar datos predeterminados en tabla proveedores si tiene ficha activa
         cursor.execute(
@@ -1204,7 +1259,7 @@ def actualizar_perfil_negocio(negocio_id: int, datos: ActualizarPerfilRequest):
                 nombre_final.upper(),
                 tel_clean,
                 dir_clean,
-                dir_clean,
+                ciudad_clean,
                 envio_bool,
                 negocio_id,
             ),
@@ -1216,11 +1271,15 @@ def actualizar_perfil_negocio(negocio_id: int, datos: ActualizarPerfilRequest):
             "mensaje": "Perfil actualizado correctamente",
             "perfil": {
                 "negocio_id": negocio_id,
+                "nombre_usuario": (datos.nombre or "").strip(),
                 "nombre_negocio": nombre_final,
                 "tipo_cuenta": tipo_cta,
+                "es_proveedor": tipo_cta == "proveedor",
                 "telefono": tel_clean,
                 "direccion": dir_clean,
+                "ciudad": ciudad_clean,
                 "envio_domicilio": envio_bool,
+                "ofrece_domicilio": envio_bool,
             },
         }
     except HTTPException:
