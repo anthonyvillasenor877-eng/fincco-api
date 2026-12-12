@@ -25,7 +25,7 @@ app.add_middleware(
 MP_ACCESS_TOKEN = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = float(os.getenv("PRECIO_SUSCRIPCION_MXN", "199.0"))
 ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "FINCCO_ADMIN_2026")
-RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://tu-app-fincco.onrender.com")
+RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com")
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -76,7 +76,7 @@ def init_db():
                 usuario_id INT NOT NULL,
                 asunto VARCHAR(180) NOT NULL,
                 mensaje TEXT NOT NULL,
-                respuesta_admin TEXT DEFAULT '',
+                respuesta_admin TEXT NULL,
                 estado VARCHAR(30) NOT NULL DEFAULT 'abierto',
                 creado_en VARCHAR(40) NOT NULL,
                 FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
@@ -177,7 +177,16 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+        cur.close()
+        conn.close()
+        return {"status": "healthy", "mysql": "conectado"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
 
 
 # --- AUTENTICACIÓN ---
@@ -564,34 +573,37 @@ def admin_enviar_notificacion(req: NotificacionAdminReq, x_admin_key: Optional[s
 def admin_limpiar_datos_anteriores(x_admin_key: Optional[str] = Header(None)):
     """Borra las tablas viejas de la versión anterior de Fincco y deja limpias las tablas SaaS."""
     verificar_admin(x_admin_key)
-    conn = get_conn()
-    cur = conn.cursor()
     try:
-        cur.execute("SET FOREIGN_KEY_CHECKS = 0;")
-        tablas_viejas = [
-            "venta_detalles",
-            "ventas",
-            "producto_ingredientes",
-            "productos",
-            "compras_insumos",
-            "almacen",
-            "proveedores",
-            "gastos",
-            "cierres_caja",
-            "bug_reports",
-            "usuarios",
-            "fincco_pagos",
-            "fincco_notificaciones",
-            "fincco_reportes",
-            "fincco_respaldos",
-            "fincco_usuarios",
-        ]
-        for t in tablas_viejas:
-            cur.execute(f"DROP TABLE IF EXISTS `{t}`;")
-        cur.execute("SET FOREIGN_KEY_CHECKS = 1;")
-    finally:
-        cur.close()
-        conn.close()
+        conn = get_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute("SET FOREIGN_KEY_CHECKS = 0;")
+            tablas_viejas = [
+                "venta_detalles",
+                "ventas",
+                "producto_ingredientes",
+                "productos",
+                "compras_insumos",
+                "almacen",
+                "proveedores",
+                "gastos",
+                "cierres_caja",
+                "bug_reports",
+                "usuarios",
+                "fincco_pagos",
+                "fincco_notificaciones",
+                "fincco_reportes",
+                "fincco_respaldos",
+                "fincco_usuarios",
+            ]
+            for t in tablas_viejas:
+                cur.execute(f"DROP TABLE IF EXISTS `{t}`;")
+            cur.execute("SET FOREIGN_KEY_CHECKS = 1;")
+        finally:
+            cur.close()
+            conn.close()
 
-    init_db()
-    return {"ok": True, "mensaje": "Datos y tablas anteriores de Fincco eliminados; tablas SaaS creadas desde cero."}
+        init_db()
+        return {"ok": True, "mensaje": "Datos y tablas anteriores de Fincco eliminados; tablas SaaS creadas desde cero."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al reiniciar MySQL: {str(e)}")
