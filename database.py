@@ -18,7 +18,8 @@ def get_db_connection():
             "user": user,
             "password": password,
             "database": database,
-            "autocommit": False,
+            "charset": "utf8mb4",
+            "autocommit": True,
         }
         if use_ssl:
             kwargs["ssl_verify_cert"] = True
@@ -26,3 +27,10 @@ def get_db_connection():
     except Error as e:
         print(f"[Error conexión MySQL]: {e}")
         return None
+
+
+def get_conn():
+    conn = get_db_connection()
+    if conn is None:
+        raise RuntimeError("No se pudo establecer conexión con la base de datos MySQL.")
+    return conn
