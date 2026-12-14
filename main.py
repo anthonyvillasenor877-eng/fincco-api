@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -12,7 +13,7 @@ from pydantic import BaseModel
 
 from database import get_conn
 
-app = FastAPI(title="Fincco SaaS API", version="1.0.0")
+app = FastAPI(title="Fincco SaaS API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -24,7 +25,8 @@ app.add_middleware(
 
 MP_ACCESS_TOKEN = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = float(os.getenv("PRECIO_SUSCRIPCION_MXN", "199.0"))
-ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "FINCCO_ADMIN_2026")
+# Esta clave NUNCA va en el APK; solo vive en las variables de entorno de Render
+SERVER_SESSION_SECRET = os.getenv("ADMIN_SECRET_KEY", "CAMBIA_ESTA_CLAVE_EN_RENDER_2026")
 RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com")
 
 
@@ -41,6 +43,59 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return hmac.compare_digest(hash_password(password, salt), stored_hash)
     except Exception:
         return False
+
+
+def crear_token_sesion(usuario_id: int, es_admin: bool, dias_validez: int = 30) -> str:
+    exp = int(time.time()) + (dias_validez * 86400)
+    payload = f"{usuario_id}:{1 if es_admin else 0}:{exp}"
+    firma = hmac.new(
+        SERVER_SESSION_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}.{firma}"
+
+
+def verificar_admin(authorization: Optional[str]) -> int:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Sesión administrativa requerida.")
+
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        payload, firma_recibida = token.rsplit(".", 1)
+        firma_esperada = hmac.new(
+            SERVER_SESSION_SECRET.encode("utf-8"),
+            payload.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        if not hmac.compare_digest(firma_recibida, firma_esperada):
+            raise HTTPException(status_code=403, detail="Token inválido o alterado.")
+
+        user_id_str, es_admin_str, exp_str = payload.split(":")
+        if int(exp_str) < int(time.time()):
+            raise HTTPException(status_code=401, detail="Tu sesión expiró. Vuelve a iniciar sesión.")
+        if es_admin_str != "1":
+            raise HTTPException(status_code=403, detail="No tienes permisos de administrador.")
+
+        user_id = int(user_id_str)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=403, detail="Token de autorización malformado.")
+
+    # Validación directa contra MySQL
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT es_admin FROM fincco_usuarios WHERE id = %s", (user_id,))
+        row = cur.fetchone()
+        if not row or not row["es_admin"]:
+            raise HTTPException(status_code=403, detail="Permisos de administrador revocados en base de datos.")
+        return user_id
+    finally:
+        cur.close()
+        conn.close()
 
 
 def init_db():
@@ -168,11 +223,6 @@ class CrearPagoReq(BaseModel):
     usuario_id: int
 
 
-def verificar_admin(x_admin_key: Optional[str]):
-    if x_admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=403, detail="Acceso denegado: clave de administrador inválida.")
-
-
 # --- RUTAS GENERALES ---
 @app.get("/")
 def root():
@@ -207,7 +257,7 @@ def registrar_usuario(req: RegistroReq):
         if cur.fetchone():
             raise HTTPException(status_code=409, detail="Ese correo ya está registrado.")
 
-        es_admin = 1 if email in ("admin@fincco.com", "tony@fincco.com") or email.startswith("admin") else 0
+        es_admin = 1 if email in ("admin@fincco.com", "tony@fincco.com") else 0
         vence_el = datetime.now() + timedelta(days=15)
         pwd_hash = hash_password(req.password.strip())
 
@@ -231,7 +281,9 @@ def registrar_usuario(req: RegistroReq):
             ),
         )
 
+        token = crear_token_sesion(user_id, bool(es_admin))
         return {
+            "token": token,
             "usuario": {
                 "id": user_id,
                 "nombre": req.nombre.strip() or "Cliente",
@@ -240,7 +292,7 @@ def registrar_usuario(req: RegistroReq):
                 "es_admin": bool(es_admin),
                 "estado_suscripcion": "prueba",
                 "vence_el": vence_el.strftime("%Y-%m-%d"),
-            }
+            },
         }
     finally:
         cur.close()
@@ -268,7 +320,9 @@ def login_usuario(req: LoginReq):
         cur.execute("SELECT actualizado_en FROM fincco_respaldos WHERE usuario_id = %s", (user["id"],))
         resp = cur.fetchone()
 
+        token = crear_token_sesion(user["id"], bool(user["es_admin"]))
         return {
+            "token": token,
             "usuario": {
                 "id": user["id"],
                 "nombre": user["nombre"],
@@ -278,7 +332,7 @@ def login_usuario(req: LoginReq):
                 "estado_suscripcion": estado,
                 "vence_el": vence_dt.strftime("%Y-%m-%d"),
                 "ultimo_respaldo": resp["actualizado_en"] if resp else "Sin respaldo aún",
-            }
+            },
         }
     finally:
         cur.close()
@@ -467,10 +521,10 @@ def listar_notificaciones(usuario_id: int):
         conn.close()
 
 
-# --- PANEL ADMIN SAAS ---
+# --- PANEL ADMIN SAAS (PROTEGIDO POR SESIÓN DE ADMINISTRADOR) ---
 @app.get("/admin/dashboard")
-def admin_dashboard(x_admin_key: Optional[str] = Header(None)):
-    verificar_admin(x_admin_key)
+def admin_dashboard(authorization: Optional[str] = Header(None)):
+    verificar_admin(authorization)
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
     try:
@@ -517,32 +571,51 @@ def admin_dashboard(x_admin_key: Optional[str] = Header(None)):
 
 
 @app.post("/admin/usuario/estado")
-def admin_actualizar_usuario(req: EstadoUsuarioReq, x_admin_key: Optional[str] = Header(None)):
-    verificar_admin(x_admin_key)
+def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str] = Header(None)):
+    verificar_admin(authorization)
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
     try:
-        cur.execute("SELECT vence_el FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
+        cur.execute(
+            "SELECT vence_el, estado_suscripcion, es_admin FROM fincco_usuarios WHERE id = %s",
+            (req.usuario_id,),
+        )
         u = cur.fetchone()
         if not u:
             raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
-        base = u["vence_el"] if u["vence_el"] > datetime.now() else datetime.now()
-        nueva_fecha = base + timedelta(days=req.dias_extra) if req.dias_extra > 0 else u["vence_el"]
+        ahora = datetime.now()
+        if req.dias_extra > 0:
+            base = u["vence_el"] if u["vence_el"] > ahora else ahora
+            nueva_fecha = base + timedelta(days=req.dias_extra)
+            nuevo_estado = req.estado_suscripcion or "activo"
+        elif req.dias_extra < 0:
+            nueva_fecha = u["vence_el"] + timedelta(days=req.dias_extra)
+            if not u["es_admin"] and nueva_fecha <= ahora:
+                nuevo_estado = "vencido"
+            else:
+                nuevo_estado = req.estado_suscripcion or u["estado_suscripcion"]
+        else:
+            nueva_fecha = u["vence_el"]
+            nuevo_estado = req.estado_suscripcion
 
         cur.execute(
             "UPDATE fincco_usuarios SET estado_suscripcion = %s, vence_el = %s WHERE id = %s",
-            (req.estado_suscripcion, nueva_fecha, req.usuario_id),
+            (nuevo_estado, nueva_fecha, req.usuario_id),
         )
-        return {"ok": True}
+        return {
+            "ok": True,
+            "vence_el": nueva_fecha.strftime("%Y-%m-%d"),
+            "estado_suscripcion": nuevo_estado,
+        }
     finally:
         cur.close()
         conn.close()
 
 
 @app.post("/admin/usuario/eliminar")
-def admin_eliminar_usuario(req: EliminarUsuarioReq, x_admin_key: Optional[str] = Header(None)):
-    verificar_admin(x_admin_key)
+def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str] = Header(None)):
+    verificar_admin(authorization)
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
     try:
@@ -554,7 +627,6 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, x_admin_key: Optional[str] =
         if user["es_admin"]:
             raise HTTPException(status_code=400, detail="No se puede eliminar una cuenta de administrador.")
 
-        # Elimina primero registros dependientes para mantener integridad en MySQL
         cur.execute("DELETE FROM fincco_notificaciones WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_respaldos WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_reportes WHERE usuario_id = %s", (req.usuario_id,))
@@ -568,8 +640,8 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, x_admin_key: Optional[str] =
 
 
 @app.post("/admin/reportes/responder")
-def admin_responder_reporte(req: ResponderReporteReq, x_admin_key: Optional[str] = Header(None)):
-    verificar_admin(x_admin_key)
+def admin_responder_reporte(req: ResponderReporteReq, authorization: Optional[str] = Header(None)):
+    verificar_admin(authorization)
     conn = get_conn()
     cur = conn.cursor()
     try:
@@ -584,8 +656,8 @@ def admin_responder_reporte(req: ResponderReporteReq, x_admin_key: Optional[str]
 
 
 @app.post("/admin/notificaciones/enviar")
-def admin_enviar_notificacion(req: NotificacionAdminReq, x_admin_key: Optional[str] = Header(None)):
-    verificar_admin(x_admin_key)
+def admin_enviar_notificacion(req: NotificacionAdminReq, authorization: Optional[str] = Header(None)):
+    verificar_admin(authorization)
     conn = get_conn()
     cur = conn.cursor()
     try:
@@ -598,43 +670,3 @@ def admin_enviar_notificacion(req: NotificacionAdminReq, x_admin_key: Optional[s
     finally:
         cur.close()
         conn.close()
-
-
-@app.post("/admin/reset-fincco-db")
-def admin_limpiar_datos_anteriores(x_admin_key: Optional[str] = Header(None)):
-    """Borra las tablas viejas de la versión anterior de Fincco y deja limpias las tablas SaaS."""
-    verificar_admin(x_admin_key)
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        try:
-            cur.execute("SET FOREIGN_KEY_CHECKS = 0;")
-            tablas_viejas = [
-                "venta_detalles",
-                "ventas",
-                "producto_ingredientes",
-                "productos",
-                "compras_insumos",
-                "almacen",
-                "proveedores",
-                "gastos",
-                "cierres_caja",
-                "bug_reports",
-                "usuarios",
-                "fincco_pagos",
-                "fincco_notificaciones",
-                "fincco_reportes",
-                "fincco_respaldos",
-                "fincco_usuarios",
-            ]
-            for t in tablas_viejas:
-                cur.execute(f"DROP TABLE IF EXISTS `{t}`;")
-            cur.execute("SET FOREIGN_KEY_CHECKS = 1;")
-        finally:
-            cur.close()
-            conn.close()
-
-        init_db()
-        return {"ok": True, "mensaje": "Datos y tablas anteriores de Fincco eliminados; tablas SaaS creadas desde cero."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error al reiniciar MySQL: {str(e)}")
