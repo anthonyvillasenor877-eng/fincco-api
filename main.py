@@ -160,6 +160,10 @@ class EstadoUsuarioReq(BaseModel):
     dias_extra: int = 0
 
 
+class EliminarUsuarioReq(BaseModel):
+    usuario_id: int
+
+
 class CrearPagoReq(BaseModel):
     usuario_id: int
 
@@ -531,6 +535,33 @@ def admin_actualizar_usuario(req: EstadoUsuarioReq, x_admin_key: Optional[str] =
             (req.estado_suscripcion, nueva_fecha, req.usuario_id),
         )
         return {"ok": True}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/admin/usuario/eliminar")
+def admin_eliminar_usuario(req: EliminarUsuarioReq, x_admin_key: Optional[str] = Header(None)):
+    verificar_admin(x_admin_key)
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id, es_admin FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+        if user["es_admin"]:
+            raise HTTPException(status_code=400, detail="No se puede eliminar una cuenta de administrador.")
+
+        # Elimina primero registros dependientes para mantener integridad en MySQL
+        cur.execute("DELETE FROM fincco_notificaciones WHERE usuario_id = %s", (req.usuario_id,))
+        cur.execute("DELETE FROM fincco_respaldos WHERE usuario_id = %s", (req.usuario_id,))
+        cur.execute("DELETE FROM fincco_reportes WHERE usuario_id = %s", (req.usuario_id,))
+        cur.execute("DELETE FROM fincco_pagos WHERE usuario_id = %s", (req.usuario_id,))
+        cur.execute("DELETE FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
+
+        return {"ok": True, "mensaje": f"Usuario #{req.usuario_id} eliminado correctamente."}
     finally:
         cur.close()
         conn.close()
