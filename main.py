@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from database import get_conn
 
-app = FastAPI(title="Fincco SaaS API", version="1.1.0")
+app = FastAPI(title="Fincco SaaS API", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -243,7 +243,7 @@ def health():
         raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
 
 
-# --- AUTENTICACIÓN ---
+# --- AUTENTICACIÓN Y VIGENCIA ---
 @app.post("/auth/registro")
 def registrar_usuario(req: RegistroReq):
     email = req.email.strip().lower()
@@ -333,6 +333,39 @@ def login_usuario(req: LoginReq):
                 "vence_el": vence_dt.strftime("%Y-%m-%d"),
                 "ultimo_respaldo": resp["actualizado_en"] if resp else "Sin respaldo aún",
             },
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/usuario/estado/{usuario_id}")
+def obtener_estado_usuario(usuario_id: int):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT id, es_admin, estado_suscripcion, vence_el FROM fincco_usuarios WHERE id = %s",
+            (usuario_id,),
+        )
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+        vence_dt: datetime = user["vence_el"]
+        estado = user["estado_suscripcion"]
+        if not user["es_admin"] and vence_dt < datetime.now() and estado != "vencido":
+            estado = "vencido"
+            cur.execute(
+                "UPDATE fincco_usuarios SET estado_suscripcion = 'vencido' WHERE id = %s",
+                (usuario_id,),
+            )
+
+        return {
+            "id": user["id"],
+            "es_admin": bool(user["es_admin"]),
+            "estado_suscripcion": estado,
+            "vence_el": vence_dt.strftime("%Y-%m-%d"),
         }
     finally:
         cur.close()
