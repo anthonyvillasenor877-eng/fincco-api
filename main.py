@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from datetime import datetime, timedelta
@@ -14,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from database import get_conn
 
-app = FastAPI(title="Fincco SaaS API", version="2.0.0")
+app = FastAPI(title="Fincco SaaS API", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,6 +30,7 @@ PRECIO_SUSCRIPCION_MXN = float(os.getenv("PRECIO_SUSCRIPCION_MXN", "199.0"))
 # Esta clave NUNCA va en el APK; solo vive en las variables de entorno de Render
 SERVER_SESSION_SECRET = os.getenv("ADMIN_SECRET_KEY", "CAMBIA_ESTA_CLAVE_EN_RENDER_2026")
 RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com")
+DEFAULT_WHATSAPP_ADMIN = os.getenv("DEFAULT_WHATSAPP_ADMIN", "524438744587")
 
 # Correos admin con permiso para entrar por correo/contraseña
 ADMIN_EMAILS = {
@@ -55,6 +57,7 @@ TABLAS_SYNC_PERMITIDAS = {
     "ordenes",
     "orden_detalles",
     "gastos",
+    "gastos_fijos",
     "cierres_caja",
 }
 
@@ -72,6 +75,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return hmac.compare_digest(hash_password(password, salt), stored_hash)
     except Exception:
         return False
+
+
+def generar_password_temporal(longitud: int = 8) -> str:
+    alfabeto = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alfabeto) for _ in range(longitud))
+
+
+def normalizar_whatsapp(raw: str) -> str:
+    digitos = re.sub(r"\D", "", raw or "")
+    if len(digitos) == 10:
+        return f"52{digitos}"
+    return digitos
 
 
 def crear_token_sesion(usuario_id: int, es_admin: bool, dias_validez: int = 30) -> str:
@@ -161,7 +176,7 @@ def verificar_admin(authorization: Optional[str]) -> int:
         conn.close()
 
 
-def agregar_columna_si_no_existe(cur, tabla: str, columna: str, definicion: str):
+def agregar_columna_si_no_existe(cur, tabla: str, columna: str, definicion: str) -> bool:
     cur.execute(
         """
         SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
@@ -171,6 +186,60 @@ def agregar_columna_si_no_existe(cur, tabla: str, columna: str, definicion: str)
     )
     if cur.fetchone()[0] == 0:
         cur.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
+        return True
+    return False
+
+
+def obtener_whatsapp_admin(cur) -> str:
+    cur.execute(
+        "SELECT valor FROM fincco_config_global WHERE clave = 'whatsapp_admin'",
+    )
+    row = cur.fetchone()
+    if row:
+        valor = row["valor"] if isinstance(row, dict) else row[0]
+        limpio = normalizar_whatsapp(str(valor))
+        if len(limpio) >= 10:
+            return limpio
+    return normalizar_whatsapp(DEFAULT_WHATSAPP_ADMIN)
+
+
+def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
+    cur.execute(
+        "SELECT ultimo_notif_visto_id FROM fincco_usuarios WHERE id = %s",
+        (usuario_id,),
+    )
+    u = cur.fetchone()
+    ultimo_visto = int((u or {}).get("ultimo_notif_visto_id") or 0)
+
+    cur.execute(
+        """
+        SELECT COUNT(*) AS total
+        FROM fincco_notificaciones
+        WHERE (usuario_id IS NULL OR usuario_id = %s) AND id > %s
+        """,
+        (usuario_id, ultimo_visto),
+    )
+    no_leidas = int(cur.fetchone()["total"] or 0)
+
+    cur.execute(
+        """
+        SELECT COUNT(*) AS total
+        FROM fincco_reportes
+        WHERE usuario_id = %s
+          AND respuesta_admin IS NOT NULL
+          AND TRIM(respuesta_admin) != ''
+          AND respuesta_leida = 0
+        """,
+        (usuario_id,),
+    )
+    reportes_no_leidos = int(cur.fetchone()["total"] or 0)
+
+    return {
+        "ultimo_notif_visto_id": ultimo_visto,
+        "notificaciones_no_leidas": no_leidas,
+        "reportes_respondidos_no_leidos": reportes_no_leidos,
+        "total_no_leidos": max(no_leidas, reportes_no_leidos),
+    }
 
 
 def init_db():
@@ -191,13 +260,60 @@ def init_db():
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
 
-        # Columnas nuevas compatibles con usuarios existentes
+        # Columnas compatibles con usuarios existentes
         agregar_columna_si_no_existe(cur, "fincco_usuarios", "google_sub", "VARCHAR(128) NULL")
         agregar_columna_si_no_existe(
             cur,
             "fincco_usuarios",
             "auth_provider",
             "VARCHAR(20) NOT NULL DEFAULT 'password'",
+        )
+        col_pwd_cfg = agregar_columna_si_no_existe(
+            cur,
+            "fincco_usuarios",
+            "password_configurada",
+            "TINYINT(1) NOT NULL DEFAULT 0",
+        )
+        agregar_columna_si_no_existe(
+            cur,
+            "fincco_usuarios",
+            "password_temporal",
+            "TINYINT(1) NOT NULL DEFAULT 0",
+        )
+        agregar_columna_si_no_existe(
+            cur,
+            "fincco_usuarios",
+            "password_actualizada_en",
+            "VARCHAR(40) NULL",
+        )
+        agregar_columna_si_no_existe(
+            cur,
+            "fincco_usuarios",
+            "ultimo_notif_visto_id",
+            "INT NOT NULL DEFAULT 0",
+        )
+
+        # Solo se ejecuta la primera vez que se crea la columna:
+        # cuentas admin o de contraseña ya tienen clave real; cuentas Google previas quedan en 0.
+        if col_pwd_cfg:
+            cur.execute(
+                "UPDATE fincco_usuarios SET password_configurada = 1 WHERE auth_provider = 'password' OR es_admin = 1"
+            )
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS fincco_config_global (
+                clave VARCHAR(64) PRIMARY KEY,
+                valor VARCHAR(255) NOT NULL,
+                actualizado_en VARCHAR(40) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+        ahora_init = datetime.now().strftime("%d/%m/%Y %H:%M")
+        cur.execute(
+            """
+            INSERT IGNORE INTO fincco_config_global (clave, valor, actualizado_en)
+            VALUES ('whatsapp_admin', %s, %s)
+            """,
+            (normalizar_whatsapp(DEFAULT_WHATSAPP_ADMIN), ahora_init),
         )
 
         cur.execute("""
@@ -209,7 +325,6 @@ def init_db():
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
 
-        # Tabla nueva para fusión y sincronización multi-dispositivo (Punto 8)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS fincco_sync_registros (
                 id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -239,6 +354,18 @@ def init_db():
                 FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
+        agregar_columna_si_no_existe(
+            cur,
+            "fincco_reportes",
+            "respuesta_leida",
+            "TINYINT(1) NOT NULL DEFAULT 0",
+        )
+        agregar_columna_si_no_existe(
+            cur,
+            "fincco_reportes",
+            "respondido_en",
+            "VARCHAR(40) NULL",
+        )
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS fincco_notificaciones (
@@ -293,6 +420,26 @@ class GoogleAuthReq(BaseModel):
     negocio: Optional[str] = None
 
 
+class ConfigurarPasswordReq(BaseModel):
+    nueva_password: str
+    password_actual: Optional[str] = None
+
+
+class VerificarPasswordReq(BaseModel):
+    password: str
+
+
+class AdminPasswordUsuarioReq(BaseModel):
+    usuario_id: int
+    nueva_password: Optional[str] = None
+    generar_temporal: bool = False
+    es_temporal: bool = False
+
+
+class AdminWhatsappReq(BaseModel):
+    whatsapp_admin: str
+
+
 class RespaldoReq(BaseModel):
     usuario_id: int
     datos_json: str
@@ -338,7 +485,7 @@ class CrearPagoReq(BaseModel):
 # --- RUTAS GENERALES ---
 @app.get("/")
 def root():
-    return {"status": "ok", "servicio": "Fincco SaaS API", "version": "2.0.0"}
+    return {"status": "ok", "servicio": "Fincco SaaS API", "version": "2.1.0"}
 
 
 @app.get("/health")
@@ -350,9 +497,24 @@ def health():
         cur.fetchone()
         cur.close()
         conn.close()
-        return {"status": "healthy", "mysql": "conectado"}
+        return {"status": "healthy", "mysql": "conectado", "version": "2.1.0"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
+
+
+@app.get("/config/publica")
+def obtener_config_publica():
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        wa = obtener_whatsapp_admin(cur)
+        return {
+            "whatsapp_admin": wa,
+            "whatsapp_url": f"https://wa.me/{wa}",
+        }
+    finally:
+        cur.close()
+        conn.close()
 
 
 # --- AUTENTICACIÓN (SOLO GOOGLE PARA CLIENTES; CONTRASEÑA SOLO ADMIN) ---
@@ -421,8 +583,9 @@ def auth_google(req: GoogleAuthReq):
             cur.execute(
                 """
                 INSERT INTO fincco_usuarios
-                  (nombre, negocio, email, password_hash, es_admin, estado_suscripcion, vence_el, google_sub, auth_provider)
-                VALUES (%s, %s, %s, %s, %s, 'prueba', %s, %s, 'google')
+                  (nombre, negocio, email, password_hash, es_admin, estado_suscripcion, vence_el,
+                   google_sub, auth_provider, password_configurada, password_temporal, ultimo_notif_visto_id)
+                VALUES (%s, %s, %s, %s, %s, 'prueba', %s, %s, 'google', 0, 0, 0)
                 """,
                 (nombre, negocio_sugerido, email, pwd_random, es_admin, vence_el, google_sub),
             )
@@ -443,6 +606,8 @@ def auth_google(req: GoogleAuthReq):
             negocio_final = negocio_sugerido
             nombre_final = nombre
             es_admin_bool = bool(es_admin)
+            password_configurada = False
+            password_temporal = False
             ultimo_respaldo = "Sin respaldo aún"
         else:
             user_id = user["id"]
@@ -462,11 +627,15 @@ def auth_google(req: GoogleAuthReq):
                 )
             negocio_final = user["negocio"]
             nombre_final = user["nombre"]
+            password_configurada = bool(user.get("password_configurada") or 0)
+            password_temporal = bool(user.get("password_temporal") or 0)
 
             cur.execute("SELECT actualizado_en FROM fincco_respaldos WHERE usuario_id = %s", (user_id,))
             resp = cur.fetchone()
             ultimo_respaldo = resp["actualizado_en"] if resp else "Sin respaldo aún"
 
+        alertas = contar_alertas_usuario(cur, user_id)
+        whatsapp_admin = obtener_whatsapp_admin(cur)
         token = crear_token_sesion(user_id, es_admin_bool)
         return {
             "token": token,
@@ -480,6 +649,12 @@ def auth_google(req: GoogleAuthReq):
                 "estado_suscripcion": estado,
                 "vence_el": vence_el.strftime("%Y-%m-%d"),
                 "ultimo_respaldo": ultimo_respaldo,
+                "password_configurada": password_configurada,
+                "password_temporal": password_temporal,
+                "whatsapp_admin": whatsapp_admin,
+                "notificaciones_no_leidas": alertas["notificaciones_no_leidas"],
+                "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
+                "total_no_leidos": alertas["total_no_leidos"],
             },
         }
     finally:
@@ -510,6 +685,8 @@ def login_usuario(req: LoginReq):
         estado = user["estado_suscripcion"]
         cur.execute("SELECT actualizado_en FROM fincco_respaldos WHERE usuario_id = %s", (user["id"],))
         resp = cur.fetchone()
+        alertas = contar_alertas_usuario(cur, user["id"])
+        whatsapp_admin = obtener_whatsapp_admin(cur)
 
         token = crear_token_sesion(user["id"], True)
         return {
@@ -523,7 +700,124 @@ def login_usuario(req: LoginReq):
                 "estado_suscripcion": estado,
                 "vence_el": vence_dt.strftime("%Y-%m-%d"),
                 "ultimo_respaldo": resp["actualizado_en"] if resp else "Sin respaldo aún",
+                "password_configurada": True,
+                "password_temporal": bool(user.get("password_temporal") or 0),
+                "whatsapp_admin": whatsapp_admin,
+                "notificaciones_no_leidas": alertas["notificaciones_no_leidas"],
+                "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
+                "total_no_leidos": alertas["total_no_leidos"],
             },
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+# --- CONTRASEÑA ÚNICA (CUENTA + CLAVE DE ENCARGADO) ---
+@app.post("/auth/password/configurar")
+def configurar_password_usuario(
+    req: ConfigurarPasswordReq,
+    authorization: Optional[str] = Header(None),
+):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+
+    nueva = (req.nueva_password or "").strip()
+    if len(nueva) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="La contraseña debe tener al menos 4 caracteres.",
+        )
+    if len(nueva) > 64:
+        raise HTTPException(
+            status_code=400,
+            detail="La contraseña no puede superar los 64 caracteres.",
+        )
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT password_hash, password_configurada FROM fincco_usuarios WHERE id = %s",
+            (uid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+        ya_configurada = bool(row.get("password_configurada") or 0)
+        if ya_configurada:
+            actual = (req.password_actual or "").strip()
+            if not actual:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ingresa tu contraseña actual para poder cambiarla.",
+                )
+            if not verify_password(actual, row["password_hash"]):
+                raise HTTPException(
+                    status_code=403,
+                    detail="La contraseña actual es incorrecta.",
+                )
+
+        ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+        nuevo_hash = hash_password(nueva)
+        cur.execute(
+            """
+            UPDATE fincco_usuarios
+            SET password_hash = %s,
+                password_configurada = 1,
+                password_temporal = 0,
+                password_actualizada_en = %s
+            WHERE id = %s
+            """,
+            (nuevo_hash, ahora, uid),
+        )
+        return {
+            "ok": True,
+            "password_configurada": True,
+            "password_temporal": False,
+            "password_actualizada_en": ahora,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/auth/password/verificar")
+def verificar_password_usuario(
+    req: VerificarPasswordReq,
+    authorization: Optional[str] = Header(None),
+):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+    clave = (req.password or "").strip()
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT password_hash, password_configurada FROM fincco_usuarios WHERE id = %s",
+            (uid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+        configurada = bool(row.get("password_configurada") or 0)
+        if not configurada:
+            return {
+                "ok": True,
+                "valida": False,
+                "password_configurada": False,
+                "detail": "Aún no has configurado tu contraseña de encargado.",
+            }
+
+        valida = bool(clave) and verify_password(clave, row["password_hash"])
+        return {
+            "ok": True,
+            "valida": valida,
+            "password_configurada": True,
+            "detail": "" if valida else "Contraseña incorrecta.",
         }
     finally:
         cur.close()
@@ -536,7 +830,12 @@ def obtener_estado_usuario(usuario_id: int):
     cur = conn.cursor(dictionary=True)
     try:
         cur.execute(
-            "SELECT id, es_admin, estado_suscripcion, vence_el FROM fincco_usuarios WHERE id = %s",
+            """
+            SELECT id, es_admin, estado_suscripcion, vence_el,
+                   password_configurada, password_temporal
+            FROM fincco_usuarios
+            WHERE id = %s
+            """,
             (usuario_id,),
         )
         user = cur.fetchone()
@@ -552,18 +851,27 @@ def obtener_estado_usuario(usuario_id: int):
                 (usuario_id,),
             )
 
+        alertas = contar_alertas_usuario(cur, usuario_id)
+        whatsapp_admin = obtener_whatsapp_admin(cur)
+
         return {
             "id": user["id"],
             "es_admin": bool(user["es_admin"]),
             "estado_suscripcion": estado,
             "vence_el": vence_dt.strftime("%Y-%m-%d"),
+            "password_configurada": bool(user.get("password_configurada") or 0),
+            "password_temporal": bool(user.get("password_temporal") or 0),
+            "whatsapp_admin": whatsapp_admin,
+            "notificaciones_no_leidas": alertas["notificaciones_no_leidas"],
+            "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
+            "total_no_leidos": alertas["total_no_leidos"],
         }
     finally:
         cur.close()
         conn.close()
 
 
-# --- SINCRONIZACIÓN MULTI-DISPOSITIVO (PUNTO 8) ---
+# --- SINCRONIZACIÓN MULTI-DISPOSITIVO ---
 @app.get("/sync/resumen")
 def sync_resumen(authorization: Optional[str] = Header(None)):
     sesion = verificar_usuario(authorization)
@@ -665,7 +973,6 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
                     )
                     aceptados[tabla].append(sync_uuid)
                 else:
-                    # El servidor ya tiene una versión más reciente; el cliente la bajará en /sync/pull
                     omitidos_por_conflicto[tabla].append(sync_uuid)
 
         return {
@@ -689,7 +996,6 @@ def sync_pull(
     sesion = verificar_usuario(authorization)
     uid = sesion["usuario_id"]
     exclude = exclude_device.strip()[:64]
-    # Solapamiento de 2 s para no perder escrituras concurrentes del mismo milisegundo
     query_since = max(0, since_ms - 2000) if since_ms > 0 else 0
 
     conn = get_conn()
@@ -895,13 +1201,18 @@ def webhook_mercadopago(body: dict):
 # --- REPORTES Y NOTIFICACIONES ---
 @app.post("/reportes/crear")
 def crear_reporte(req: ReporteReq):
+    asunto = req.asunto.strip()
+    mensaje = req.mensaje.strip()
+    if not asunto or not mensaje:
+        raise HTTPException(status_code=400, detail="Escribe el asunto y el mensaje.")
+
     conn = get_conn()
     cur = conn.cursor()
     try:
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
-            "INSERT INTO fincco_reportes (usuario_id, asunto, mensaje, creado_en) VALUES (%s, %s, %s, %s)",
-            (req.usuario_id, req.asunto.strip(), req.mensaje.strip(), ahora),
+            "INSERT INTO fincco_reportes (usuario_id, asunto, mensaje, creado_en, respuesta_leida) VALUES (%s, %s, %s, %s, 0)",
+            (req.usuario_id, asunto, mensaje, ahora),
         )
         return {"ok": True}
     finally:
@@ -926,11 +1237,75 @@ def listar_notificaciones(usuario_id: int):
     conn = get_conn()
     cur = conn.cursor(dictionary=True)
     try:
+        alertas = contar_alertas_usuario(cur, usuario_id)
+        ultimo_visto = alertas["ultimo_notif_visto_id"]
+
         cur.execute(
             "SELECT * FROM fincco_notificaciones WHERE usuario_id IS NULL OR usuario_id = %s ORDER BY id DESC LIMIT 30",
             (usuario_id,),
         )
-        return {"notificaciones": cur.fetchall()}
+        notificaciones = cur.fetchall()
+        for n in notificaciones:
+            n["no_leida"] = int(n["id"]) > ultimo_visto
+
+        whatsapp_admin = obtener_whatsapp_admin(cur)
+        return {
+            "notificaciones": notificaciones,
+            "ultimo_notif_visto_id": ultimo_visto,
+            "no_leidas": alertas["notificaciones_no_leidas"],
+            "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
+            "total_no_leidos": alertas["total_no_leidos"],
+            "whatsapp_admin": whatsapp_admin,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/notificaciones/marcar-leidas")
+def marcar_notificaciones_leidas(authorization: Optional[str] = Header(None)):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT COALESCE(MAX(id), 0) AS max_id
+            FROM fincco_notificaciones
+            WHERE usuario_id IS NULL OR usuario_id = %s
+            """,
+            (uid,),
+        )
+        max_id = int(cur.fetchone()["max_id"] or 0)
+
+        cur.execute(
+            """
+            UPDATE fincco_usuarios
+            SET ultimo_notif_visto_id = GREATEST(ultimo_notif_visto_id, %s)
+            WHERE id = %s
+            """,
+            (max_id, uid),
+        )
+        cur.execute(
+            """
+            UPDATE fincco_reportes
+            SET respuesta_leida = 1
+            WHERE usuario_id = %s
+              AND respuesta_admin IS NOT NULL
+              AND TRIM(respuesta_admin) != ''
+            """,
+            (uid,),
+        )
+
+        return {
+            "ok": True,
+            "ultimo_notif_visto_id": max_id,
+            "notificaciones_no_leidas": 0,
+            "reportes_respondidos_no_leidos": 0,
+            "total_no_leidos": 0,
+        }
     finally:
         cur.close()
         conn.close()
@@ -945,6 +1320,7 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
     try:
         cur.execute("""
             SELECT u.id, u.nombre, u.negocio, u.email, u.es_admin, u.estado_suscripcion, u.vence_el,
+                   u.auth_provider, u.password_configurada, u.password_temporal, u.password_actualizada_en,
                    r.actualizado_en AS ultimo_respaldo
             FROM fincco_usuarios u
             LEFT JOIN fincco_respaldos r ON r.usuario_id = u.id
@@ -954,6 +1330,10 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
         for u in usuarios:
             if isinstance(u["vence_el"], datetime):
                 u["vence_el"] = u["vence_el"].strftime("%Y-%m-%d")
+            u["es_admin"] = bool(u["es_admin"])
+            u["password_configurada"] = bool(u.get("password_configurada") or 0)
+            u["password_temporal"] = bool(u.get("password_temporal") or 0)
+            u["password_actualizada_en"] = u.get("password_actualizada_en") or ""
             u["ultimo_respaldo"] = u["ultimo_respaldo"] or "Sin respaldo"
 
         cur.execute("SELECT COALESCE(SUM(monto), 0) AS total FROM fincco_pagos WHERE estado = 'aprobado'")
@@ -967,6 +1347,7 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
         """)
         reportes = cur.fetchall()
 
+        whatsapp_admin = obtener_whatsapp_admin(cur)
         activos = sum(1 for u in usuarios if u["estado_suscripcion"] in ("activo", "prueba"))
         vencidos = sum(1 for u in usuarios if u["estado_suscripcion"] == "vencido")
 
@@ -977,8 +1358,125 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
                 "vencidos": vencidos,
                 "ingresos_totales": ingresos,
             },
+            "whatsapp_admin": whatsapp_admin,
+            "config": {
+                "whatsapp_admin": whatsapp_admin,
+                "whatsapp_url": f"https://wa.me/{whatsapp_admin}",
+            },
             "usuarios": usuarios,
             "reportes": reportes,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/admin/config/whatsapp")
+def admin_actualizar_whatsapp(
+    req: AdminWhatsappReq,
+    authorization: Optional[str] = Header(None),
+):
+    verificar_admin(authorization)
+    limpio = normalizar_whatsapp(req.whatsapp_admin)
+    if len(limpio) < 10 or len(limpio) > 15:
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa un número válido de WhatsApp (10 dígitos para México o de 10 a 15 con código de país).",
+        )
+
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO fincco_config_global (clave, valor, actualizado_en)
+            VALUES ('whatsapp_admin', %s, %s)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor), actualizado_en = VALUES(actualizado_en)
+            """,
+            (limpio, ahora),
+        )
+        return {
+            "ok": True,
+            "whatsapp_admin": limpio,
+            "whatsapp_url": f"https://wa.me/{limpio}",
+            "actualizado_en": ahora,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/admin/usuario/password")
+def admin_restablecer_password_usuario(
+    req: AdminPasswordUsuarioReq,
+    authorization: Optional[str] = Header(None),
+):
+    verificar_admin(authorization)
+    manual = (req.nueva_password or "").strip()
+    es_generada = req.generar_temporal or not manual
+
+    if es_generada:
+        pwd_final = generar_password_temporal(8)
+        es_temp = True
+    else:
+        if len(manual) < 4:
+            raise HTTPException(
+                status_code=400,
+                detail="La nueva contraseña debe tener al menos 4 caracteres.",
+            )
+        if len(manual) > 64:
+            raise HTTPException(
+                status_code=400,
+                detail="La nueva contraseña no puede superar los 64 caracteres.",
+            )
+        pwd_final = manual
+        es_temp = bool(req.es_temporal)
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT id, email FROM fincco_usuarios WHERE id = %s",
+            (req.usuario_id,),
+        )
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+        ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+        nuevo_hash = hash_password(pwd_final)
+        cur.execute(
+            """
+            UPDATE fincco_usuarios
+            SET password_hash = %s,
+                password_configurada = 1,
+                password_temporal = %s,
+                password_actualizada_en = %s
+            WHERE id = %s
+            """,
+            (nuevo_hash, 1 if es_temp else 0, ahora, req.usuario_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                req.usuario_id,
+                "Contraseña / clave de encargado actualizada",
+                "El administrador actualizó tu contraseña de encargado. Si solicitaste el cambio, utiliza la nueva clave asignada para modificar Almacén o eliminar registros del Historial.",
+                ahora,
+            ),
+        )
+        return {
+            "ok": True,
+            "usuario_id": req.usuario_id,
+            "password_asignada": pwd_final,
+            "generada": es_generada,
+            "password_configurada": True,
+            "password_temporal": es_temp,
+            "password_actualizada_en": ahora,
         }
     finally:
         cur.close()
@@ -1058,12 +1556,44 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str]
 @app.post("/admin/reportes/responder")
 def admin_responder_reporte(req: ResponderReporteReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
+    respuesta = req.respuesta_admin.strip()
+    if not respuesta:
+        raise HTTPException(status_code=400, detail="La respuesta no puede estar vacía.")
+
     conn = get_conn()
-    cur = conn.cursor()
+    cur = conn.cursor(dictionary=True)
     try:
         cur.execute(
-            "UPDATE fincco_reportes SET respuesta_admin = %s, estado = 'resuelto' WHERE id = %s",
-            (req.respuesta_admin.strip(), req.reporte_id),
+            "SELECT id, usuario_id, asunto FROM fincco_reportes WHERE id = %s",
+            (req.reporte_id,),
+        )
+        rep = cur.fetchone()
+        if not rep:
+            raise HTTPException(status_code=404, detail="Reporte no encontrado.")
+
+        ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+        cur.execute(
+            """
+            UPDATE fincco_reportes
+            SET respuesta_admin = %s,
+                estado = 'resuelto',
+                respuesta_leida = 0,
+                respondido_en = %s
+            WHERE id = %s
+            """,
+            (respuesta, ahora, req.reporte_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                rep["usuario_id"],
+                f"Respuesta a tu reporte: {str(rep['asunto'])[:120]}",
+                respuesta,
+                ahora,
+            ),
         )
         return {"ok": True}
     finally:
@@ -1074,13 +1604,19 @@ def admin_responder_reporte(req: ResponderReporteReq, authorization: Optional[st
 @app.post("/admin/notificaciones/enviar")
 def admin_enviar_notificacion(req: NotificacionAdminReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
+    titulo = req.titulo.strip()
+    mensaje = req.mensaje.strip()
+    if not titulo or not mensaje:
+        raise HTTPException(status_code=400, detail="El título y el mensaje son obligatorios.")
+
+    destino_id = None if not req.usuario_id else req.usuario_id
     conn = get_conn()
     cur = conn.cursor()
     try:
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
             "INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en) VALUES (%s, %s, %s, %s)",
-            (req.usuario_id, req.titulo.strip(), req.mensaje.strip(), ahora),
+            (destino_id, titulo, mensaje, ahora),
         )
         return {"ok": True}
     finally:
