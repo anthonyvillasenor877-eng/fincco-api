@@ -59,7 +59,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in ("1", "true", "yes", "on", "si", "sí")
 
 
-API_VERSION = "2.2.1"
+API_VERSION = "2.2.2"
 
 MP_ACCESS_TOKEN = _env_str("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = _env_float("PRECIO_SUSCRIPCION_MXN", 199.0)
@@ -72,13 +72,19 @@ DEFAULT_WHATSAPP_ADMIN = _env_str("DEFAULT_WHATSAPP_ADMIN", "524438744587")
 # en /usuario/estado, /respaldo/*, /pagos/crear-preferencia, /reportes/* y /notificaciones/{id}.
 REQUIRE_STRICT_AUTH = _env_bool("REQUIRE_STRICT_AUTH", False)
 
-# Configuración SMTP para recuperación de contraseña (sin contraseñas en el código)
+# Configuración SMTP para recuperación de contraseña (respaldo local o planes de pago)
 SMTP_HOST = _env_str("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = _env_int("SMTP_PORT", 587)
-SMTP_USER = _env_str("SMTP_USER", "Fincco26@gmail.com")
+SMTP_USER = _env_str("SMTP_USER", "fincco26@gmail.com")
 SMTP_PASSWORD = (os.getenv("SMTP_PASSWORD") or "").replace(" ", "").strip()
 SMTP_FROM = _env_str("SMTP_FROM", SMTP_USER)
 RECUPERACION_EXPIRA_MINUTOS = max(5, _env_int("RECUPERACION_EXPIRA_MINUTOS", 15))
+
+# Envío por API HTTPS de Brevo (puerto 443; evita el bloqueo SMTP en Render gratuito)
+BREVO_API_KEY = _env_str("BREVO_API_KEY", "")
+BREVO_SENDER_EMAIL = _env_str("BREVO_SENDER_EMAIL", "fincco26@gmail.com").lower()
+BREVO_SENDER_NAME = _env_str("BREVO_SENDER_NAME", "Fincco")
+
 MAX_IMAGEN_BYTES = max(256 * 1024, _env_int("MAX_IMAGEN_BYTES", 5 * 1024 * 1024))
 
 # CORS configurable desde Render (ej. "https://tu-panel.com,https://admin.fincco.com")
@@ -126,6 +132,10 @@ ESTADOS_SUSCRIPCION_VALIDOS = {
 }
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _email_esta_configurado() -> bool:
+    return bool(BREVO_API_KEY or (SMTP_USER and SMTP_PASSWORD))
 
 
 @contextmanager
@@ -283,20 +293,16 @@ def _construir_ruta_imagen(usuario_id: int, sync_uuid: str, sha256_hex: str) -> 
 
 
 def enviar_correo_recuperacion(destinatario: str, nombre: str, codigo: str) -> None:
-    if not SMTP_USER or not SMTP_PASSWORD:
+    if not _email_esta_configurado():
         raise HTTPException(
             status_code=503,
-            detail="Falta configurar SMTP_USER / SMTP_PASSWORD (contraseña de aplicación de Gmail) en Render.",
+            detail="Falta configurar BREVO_API_KEY (recomendado en Render) o SMTP_USER / SMTP_PASSWORD.",
         )
 
     nombre_limpio = (nombre or "Usuario").strip() or "Usuario"
     nombre_html = html.escape(nombre_limpio)
     codigo_html = html.escape(codigo)
-
-    msg = EmailMessage()
-    msg["Subject"] = "Tu clave única para restablecer tu contraseña en Fincco"
-    msg["From"] = f"Fincco <{SMTP_FROM}>"
-    msg["To"] = destinatario
+    asunto = "Tu clave única para restablecer tu contraseña en Fincco"
 
     texto = (
         f"Hola {nombre_limpio},\n\n"
@@ -326,6 +332,38 @@ def enviar_correo_recuperacion(destinatario: str, nombre: str, codigo: str) -> N
       </p>
     </div>
     """
+
+    # Prioridad 1: API HTTPS de Brevo (puerto 443; funciona en Render gratuito)
+    if BREVO_API_KEY:
+        sender_email = (BREVO_SENDER_EMAIL or "fincco26@gmail.com").strip().lower()
+        r = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "accept": "application/json",
+                "api-key": BREVO_API_KEY,
+                "content-type": "application/json",
+            },
+            json={
+                "sender": {
+                    "name": BREVO_SENDER_NAME,
+                    "email": sender_email,
+                },
+                "to": [{"email": destinatario, "name": nombre_limpio}],
+                "subject": asunto,
+                "htmlContent": cuerpo_html,
+                "textContent": texto,
+            },
+            timeout=20,
+        )
+        if r.status_code not in (200, 201, 202):
+            raise RuntimeError(f"Brevo API respondió {r.status_code}: {r.text}")
+        return
+
+    # Prioridad 2: SMTP tradicional (para pruebas locales o planes de pago)
+    msg = EmailMessage()
+    msg["Subject"] = asunto
+    msg["From"] = f"{BREVO_SENDER_NAME} <{SMTP_FROM}>"
+    msg["To"] = destinatario
     msg.set_content(texto)
     msg.add_alternative(cuerpo_html, subtype="html")
 
@@ -699,6 +737,12 @@ async def lifespan(_app: FastAPI):
         print("AVISO DE SEGURIDAD: Configura ADMIN_SECRET_KEY en Render.")
     if not REQUIRE_STRICT_AUTH:
         print("AVISO: REQUIRE_STRICT_AUTH=0 (modo compatible). Actívalo en 1 cuando el APK envíe Bearer en todas las rutas.")
+    if BREVO_API_KEY:
+        print(f"Correo recuperación: Brevo HTTPS API activo (remitente: {BREVO_SENDER_EMAIL}).")
+    elif SMTP_USER and SMTP_PASSWORD:
+        print("Correo recuperación: SMTP configurado (en plan gratuito de Render el puerto SMTP suele estar bloqueado).")
+    else:
+        print("AVISO: Sin correo configurado (agrega BREVO_API_KEY o SMTP_USER/SMTP_PASSWORD en Render).")
     try:
         init_db()
     except Exception as e:
@@ -830,7 +874,17 @@ def health():
         with db_cursor(dictionary=False) as (_, cur):
             cur.execute("SELECT 1")
             cur.fetchone()
-        return {"status": "healthy", "mysql": "conectado", "version": API_VERSION}
+        correo_mode = (
+            "brevo"
+            if BREVO_API_KEY
+            else ("smtp" if (SMTP_USER and SMTP_PASSWORD) else "no_configurado")
+        )
+        return {
+            "status": "healthy",
+            "mysql": "conectado",
+            "version": API_VERSION,
+            "correo": correo_mode,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
 
@@ -1168,14 +1222,15 @@ def verificar_password_usuario(
 def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
     email = _validar_email(req.email)
 
-    if not SMTP_USER or not SMTP_PASSWORD:
+    if not _email_esta_configurado():
         raise HTTPException(
             status_code=503,
-            detail="Falta configurar SMTP_USER / SMTP_PASSWORD en las variables de entorno de Render para enviar correos.",
+            detail="Falta configurar BREVO_API_KEY (o SMTP_USER / SMTP_PASSWORD) en las variables de entorno de Render.",
         )
 
+    remitente_visible = (BREVO_SENDER_EMAIL if BREVO_API_KEY else SMTP_FROM) or "fincco26@gmail.com"
     mensaje_seguro = (
-        f"Si el correo está registrado en Fincco, te enviamos una clave única desde {SMTP_FROM}. "
+        f"Si el correo está registrado en Fincco, te enviamos una clave única desde {remitente_visible}. "
         "Revisa tu bandeja de entrada y spam."
     )
 
@@ -1219,7 +1274,7 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
                     detail="Espera un minuto antes de solicitar otra clave única.",
                 )
 
-        # Se guarda inicialmente como usado=1 y solo se activa tras confirmar el envío SMTP.
+        # Se guarda inicialmente como usado=1 y solo se activa tras confirmar el envío del correo.
         codigo_hash = hash_password(codigo)
         expira_en = ahora_dt + timedelta(minutes=RECUPERACION_EXPIRA_MINUTOS)
         cur.execute(
@@ -1232,7 +1287,7 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
         )
         codigo_id = cur.lastrowid
 
-    # Envío SMTP fuera de la conexión MySQL para no bloquear el pool
+    # Envío del correo fuera de la conexión MySQL para no bloquear el pool
     try:
         enviar_correo_recuperacion(email, nombre_usuario, codigo)
     except HTTPException:
@@ -1250,10 +1305,10 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
                     cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
             except Exception:
                 pass
-        print(f"[Error SMTP recuperación]: {e}")
+        print(f"[Error envío correo recuperación]: {e}")
         raise HTTPException(
             status_code=502,
-            detail="No se pudo enviar el correo de recuperación. Revisa SMTP_HOST, SMTP_PORT, SMTP_USER y SMTP_PASSWORD en Render.",
+            detail="No se pudo enviar el correo de recuperación. Revisa BREVO_API_KEY / BREVO_SENDER_EMAIL (o SMTP) en Render.",
         )
 
     # Ahora que el correo sí salió, se invalidan códigos anteriores y se activa el nuevo
