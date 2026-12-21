@@ -1,21 +1,39 @@
+import base64
+import binascii
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from email.message import EmailMessage
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from database import get_conn
 
-app = FastAPI(title="Fincco SaaS API", version="2.1.0")
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+API_VERSION = "2.2.0"
+app = FastAPI(title="Fincco SaaS API", version=API_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,8 +47,17 @@ MP_ACCESS_TOKEN = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = float(os.getenv("PRECIO_SUSCRIPCION_MXN", "199.0"))
 # Esta clave NUNCA va en el APK; solo vive en las variables de entorno de Render
 SERVER_SESSION_SECRET = os.getenv("ADMIN_SECRET_KEY", "CAMBIA_ESTA_CLAVE_EN_RENDER_2026")
-RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com")
+RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com").rstrip("/")
 DEFAULT_WHATSAPP_ADMIN = os.getenv("DEFAULT_WHATSAPP_ADMIN", "524438744587")
+
+# Configuración SMTP para recuperación de contraseña (sin contraseñas en el código)
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+SMTP_PORT = _env_int("SMTP_PORT", 587)
+SMTP_USER = os.getenv("SMTP_USER", "Fincco26@gmail.com").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").replace(" ", "").strip()
+SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER).strip() or SMTP_USER
+RECUPERACION_EXPIRA_MINUTOS = max(5, _env_int("RECUPERACION_EXPIRA_MINUTOS", 15))
+MAX_IMAGEN_BYTES = max(256 * 1024, _env_int("MAX_IMAGEN_BYTES", 5 * 1024 * 1024))
 
 # Correos admin con permiso para entrar por correo/contraseña
 ADMIN_EMAILS = {
@@ -82,11 +109,116 @@ def generar_password_temporal(longitud: int = 8) -> str:
     return "".join(secrets.choice(alfabeto) for _ in range(longitud))
 
 
+def generar_codigo_recuperacion() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
 def normalizar_whatsapp(raw: str) -> str:
     digitos = re.sub(r"\D", "", raw or "")
     if len(digitos) == 10:
         return f"52{digitos}"
     return digitos
+
+
+def _validar_sync_uuid(raw: str) -> str:
+    limpio = (raw or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", limpio):
+        raise HTTPException(
+            status_code=400,
+            detail="Identificador de producto inválido.",
+        )
+    return limpio
+
+
+def _detectar_imagen(data: bytes) -> Tuple[str, str]:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", ".gif"
+    raise HTTPException(
+        status_code=400,
+        detail="Formato de imagen no soportado. Usa JPG, PNG, WEBP o GIF.",
+    )
+
+
+def _firmar_url_imagen(usuario_id: int, sync_uuid: str, version: str) -> str:
+    msg = f"img:{usuario_id}:{sync_uuid}:{version}".encode("utf-8")
+    return hmac.new(
+        SERVER_SESSION_SECRET.encode("utf-8"),
+        msg,
+        hashlib.sha256,
+    ).hexdigest()[:24]
+
+
+def _construir_ruta_imagen(usuario_id: int, sync_uuid: str, sha256_hex: str) -> str:
+    version = sha256_hex[:12]
+    sig = _firmar_url_imagen(usuario_id, sync_uuid, version)
+    return f"/media/productos/{usuario_id}/{sync_uuid}?v={version}&sig={sig}"
+
+
+def enviar_correo_recuperacion(destinatario: str, nombre: str, codigo: str) -> None:
+    if not SMTP_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="Falta configurar SMTP_PASSWORD (contraseña de aplicación de Gmail) en Render.",
+        )
+
+    nombre_limpio = (nombre or "Usuario").strip() or "Usuario"
+    nombre_html = html.escape(nombre_limpio)
+    codigo_html = html.escape(codigo)
+
+    msg = EmailMessage()
+    msg["Subject"] = "Tu clave única para restablecer tu contraseña en Fincco"
+    msg["From"] = f"Fincco <{SMTP_FROM}>"
+    msg["To"] = destinatario
+
+    texto = (
+        f"Hola {nombre_limpio},\n\n"
+        f"Recibimos una solicitud para restablecer tu contraseña de Fincco.\n"
+        f"Tu clave única temporal es: {codigo}\n\n"
+        f"Esta clave vence en {RECUPERACION_EXPIRA_MINUTOS} minutos y solo sirve una vez.\n"
+        f"Al usarla se reemplazará tu contraseña anterior por la nueva que elijas.\n\n"
+        f"Si no solicitaste este cambio, puedes ignorar este correo.\n\n"
+        f"— Equipo Fincco"
+    )
+    cuerpo_html = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; color: #111827;">Recuperar contraseña de Fincco</h2>
+      <p style="color: #374151; font-size: 14px; line-height: 1.5;">
+        Hola <strong>{nombre_html}</strong>,<br>
+        usa esta clave única temporal para crear una nueva contraseña en la aplicación:
+      </p>
+      <div style="margin: 20px 0; padding: 16px; background: #fef9c3; border: 1px solid #eab308; border-radius: 10px; text-align: center;">
+        <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #111827;">{codigo_html}</span>
+      </div>
+      <p style="color: #4b5563; font-size: 13px; line-height: 1.5;">
+        Vence en <strong>{RECUPERACION_EXPIRA_MINUTOS} minutos</strong> y es de un solo uso.
+        Al confirmar tu nueva contraseña, la anterior quedará eliminada.
+      </p>
+      <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
+        Si no solicitaste este código, ignora este mensaje.
+      </p>
+    </div>
+    """
+    msg.set_content(texto)
+    msg.add_alternative(cuerpo_html, subtype="html")
+
+    context = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20, context=context) as smtp:
+            smtp.login(SMTP_USER, SMTP_PASSWORD)
+            smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
+            smtp.ehlo()
+            smtp.starttls(context=context)
+            smtp.ehlo()
+            smtp.login(SMTP_USER, SMTP_PASSWORD)
+            smtp.send_message(msg)
 
 
 def crear_token_sesion(usuario_id: int, es_admin: bool, dias_validez: int = 30) -> str:
@@ -205,7 +337,7 @@ def obtener_whatsapp_admin(cur) -> str:
 
 def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
     cur.execute(
-        "SELECT ultimo_notif_visto_id FROM fincco_usuarios WHERE id = %s",
+        "SELECT COALESCE(ultimo_notif_visto_id, 0) AS ultimo_notif_visto_id FROM fincco_usuarios WHERE id = %s",
         (usuario_id,),
     )
     u = cur.fetchone()
@@ -228,7 +360,7 @@ def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
         WHERE usuario_id = %s
           AND respuesta_admin IS NOT NULL
           AND TRIM(respuesta_admin) != ''
-          AND respuesta_leida = 0
+          AND COALESCE(respuesta_leida, 0) = 0
         """,
         (usuario_id,),
     )
@@ -343,6 +475,38 @@ def init_db():
         """)
 
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS fincco_producto_imagenes (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                usuario_id INT NOT NULL,
+                producto_sync_uuid VARCHAR(64) NOT NULL,
+                nombre_archivo VARCHAR(180) NOT NULL DEFAULT 'imagen.jpg',
+                mime_type VARCHAR(64) NOT NULL DEFAULT 'image/jpeg',
+                contenido LONGBLOB NOT NULL,
+                tamano_bytes INT NOT NULL DEFAULT 0,
+                sha256 VARCHAR(64) NOT NULL,
+                actualizado_en_ms BIGINT NOT NULL,
+                UNIQUE KEY uq_usuario_prod_img (usuario_id, producto_sync_uuid),
+                KEY idx_prod_img_usuario (usuario_id),
+                FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS fincco_codigos_recuperacion (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                usuario_id INT NOT NULL,
+                email VARCHAR(160) NOT NULL,
+                codigo_hash VARCHAR(255) NOT NULL,
+                expira_en DATETIME NOT NULL,
+                usado TINYINT(1) NOT NULL DEFAULT 0,
+                intentos INT NOT NULL DEFAULT 0,
+                creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                KEY idx_recup_email (email, usado, expira_en),
+                FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS fincco_reportes (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 usuario_id INT NOT NULL,
@@ -429,6 +593,27 @@ class VerificarPasswordReq(BaseModel):
     password: str
 
 
+class SolicitarRecuperacionReq(BaseModel):
+    email: str
+
+
+class ConfirmarRecuperacionReq(BaseModel):
+    email: str
+    codigo: str
+    nueva_password: str
+
+
+class SubirImagenProductoReq(BaseModel):
+    producto_sync_uuid: str
+    nombre_archivo: str = "imagen.jpg"
+    mime_type: str = "image/jpeg"
+    contenido_base64: str
+
+
+class EliminarImagenProductoReq(BaseModel):
+    producto_sync_uuid: str
+
+
 class AdminPasswordUsuarioReq(BaseModel):
     usuario_id: int
     nueva_password: Optional[str] = None
@@ -485,7 +670,7 @@ class CrearPagoReq(BaseModel):
 # --- RUTAS GENERALES ---
 @app.get("/")
 def root():
-    return {"status": "ok", "servicio": "Fincco SaaS API", "version": "2.1.0"}
+    return {"status": "ok", "servicio": "Fincco SaaS API", "version": API_VERSION}
 
 
 @app.get("/health")
@@ -497,7 +682,7 @@ def health():
         cur.fetchone()
         cur.close()
         conn.close()
-        return {"status": "healthy", "mysql": "conectado", "version": "2.1.0"}
+        return {"status": "healthy", "mysql": "conectado", "version": API_VERSION}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
 
@@ -772,6 +957,10 @@ def configurar_password_usuario(
             """,
             (nuevo_hash, ahora, uid),
         )
+        cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND usado = 0",
+            (uid,),
+        )
         return {
             "ok": True,
             "password_configurada": True,
@@ -824,6 +1013,237 @@ def verificar_password_usuario(
         conn.close()
 
 
+# --- RECUPERACIÓN DE CONTRASEÑA POR CÓDIGO DE CORREO ---
+@app.post("/auth/password/recuperar/solicitar")
+def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
+    email = (req.email or "").strip().lower()
+    if not email or "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa un correo electrónico válido.",
+        )
+
+    if not SMTP_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="Falta configurar SMTP_PASSWORD en las variables de entorno de Render para enviar correos.",
+        )
+
+    mensaje_seguro = (
+        f"Si el correo está registrado en Fincco, te enviamos una clave única desde {SMTP_FROM}. "
+        "Revisa tu bandeja de entrada y spam."
+    )
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    codigo_id = None
+    try:
+        cur.execute(
+            "SELECT id, nombre, email FROM fincco_usuarios WHERE email = %s",
+            (email,),
+        )
+        user = cur.fetchone()
+        if not user:
+            return {
+                "ok": True,
+                "mensaje": mensaje_seguro,
+                "expira_minutos": RECUPERACION_EXPIRA_MINUTOS,
+            }
+
+        ahora_dt = datetime.now()
+        cur.execute(
+            """
+            SELECT creado_en
+            FROM fincco_codigos_recuperacion
+            WHERE usuario_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user["id"],),
+        )
+        ultimo = cur.fetchone()
+        if ultimo and isinstance(ultimo.get("creado_en"), datetime):
+            if (ahora_dt - ultimo["creado_en"]).total_seconds() < 60:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Espera un minuto antes de solicitar otra clave única.",
+                )
+
+        # Invalida códigos previos pendientes antes de generar uno nuevo
+        cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND usado = 0",
+            (user["id"],),
+        )
+
+        codigo = generar_codigo_recuperacion()
+        codigo_hash = hash_password(codigo)
+        expira_en = ahora_dt + timedelta(minutes=RECUPERACION_EXPIRA_MINUTOS)
+
+        cur.execute(
+            """
+            INSERT INTO fincco_codigos_recuperacion
+              (usuario_id, email, codigo_hash, expira_en, usado, intentos, creado_en)
+            VALUES (%s, %s, %s, %s, 0, 0, %s)
+            """,
+            (user["id"], email, codigo_hash, expira_en, ahora_dt),
+        )
+        codigo_id = cur.lastrowid
+
+        enviar_correo_recuperacion(email, user.get("nombre") or "Usuario", codigo)
+        return {
+            "ok": True,
+            "mensaje": mensaje_seguro,
+            "expira_minutos": RECUPERACION_EXPIRA_MINUTOS,
+        }
+    except HTTPException:
+        if codigo_id is not None:
+            try:
+                cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
+            except Exception:
+                pass
+        raise
+    except Exception as e:
+        if codigo_id is not None:
+            try:
+                cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
+            except Exception:
+                pass
+        print(f"[Error SMTP recuperación]: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="No se pudo enviar el correo de recuperación. Revisa SMTP_HOST, SMTP_PORT, SMTP_USER y SMTP_PASSWORD en Render.",
+        )
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/auth/password/recuperar/confirmar")
+def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
+    email = (req.email or "").strip().lower()
+    codigo = re.sub(r"\s+", "", req.codigo or "")
+    nueva = (req.nueva_password or "").strip()
+
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Correo electrónico inválido.")
+    if not codigo:
+        raise HTTPException(status_code=400, detail="Ingresa la clave única que llegó a tu correo.")
+    if len(nueva) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="La nueva contraseña debe tener al menos 4 caracteres.",
+        )
+    if len(nueva) > 64:
+        raise HTTPException(
+            status_code=400,
+            detail="La nueva contraseña no puede superar los 64 caracteres.",
+        )
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id FROM fincco_usuarios WHERE email = %s", (email,))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=400, detail="Clave única inválida o expirada.")
+
+        cur.execute(
+            """
+            SELECT id, codigo_hash, expira_en, intentos
+            FROM fincco_codigos_recuperacion
+            WHERE usuario_id = %s AND usado = 0
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user["id"],),
+        )
+        reg = cur.fetchone()
+        if not reg:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay ninguna clave única activa para este correo. Solicita una nueva.",
+            )
+
+        expira_en = reg.get("expira_en")
+        if isinstance(expira_en, datetime) and expira_en < datetime.now():
+            cur.execute(
+                "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE id = %s",
+                (reg["id"],),
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="La clave única expiró. Solicita una nueva.",
+            )
+
+        intentos = int(reg.get("intentos") or 0)
+        if intentos >= 5:
+            cur.execute(
+                "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE id = %s",
+                (reg["id"],),
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Demasiados intentos incorrectos. Solicita una nueva clave única.",
+            )
+
+        if not verify_password(codigo, reg["codigo_hash"]):
+            nuevo_intento = intentos + 1
+            if nuevo_intento >= 5:
+                cur.execute(
+                    "UPDATE fincco_codigos_recuperacion SET intentos = %s, usado = 1 WHERE id = %s",
+                    (nuevo_intento, reg["id"]),
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="Demasiados intentos incorrectos. Solicita una nueva clave única.",
+                )
+            cur.execute(
+                "UPDATE fincco_codigos_recuperacion SET intentos = %s WHERE id = %s",
+                (nuevo_intento, reg["id"]),
+            )
+            raise HTTPException(status_code=400, detail="Clave única incorrecta.")
+
+        ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+        nuevo_hash = hash_password(nueva)
+        cur.execute(
+            """
+            UPDATE fincco_usuarios
+            SET password_hash = %s,
+                password_configurada = 1,
+                password_temporal = 0,
+                password_actualizada_en = %s
+            WHERE id = %s
+            """,
+            (nuevo_hash, ahora, user["id"]),
+        )
+        cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND usado = 0",
+            (user["id"],),
+        )
+        cur.execute(
+            """
+            INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                user["id"],
+                "Contraseña restablecida",
+                "Tu contraseña se actualizó con éxito usando una clave única enviada a tu correo. La contraseña anterior quedó deshabilitada.",
+                ahora,
+            ),
+        )
+        return {
+            "ok": True,
+            "mensaje": "Contraseña actualizada correctamente.",
+            "password_configurada": True,
+            "password_temporal": False,
+            "password_actualizada_en": ahora,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
 @app.get("/usuario/estado/{usuario_id}")
 def obtener_estado_usuario(usuario_id: int):
     conn = get_conn()
@@ -866,6 +1286,165 @@ def obtener_estado_usuario(usuario_id: int):
             "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
             "total_no_leidos": alertas["total_no_leidos"],
         }
+    finally:
+        cur.close()
+        conn.close()
+
+
+# --- IMÁGENES DE PRODUCTOS EN LA NUBE (MYSQL POR CUENTA) ---
+@app.post("/productos/imagen/subir")
+def subir_imagen_producto(
+    req: SubirImagenProductoReq,
+    authorization: Optional[str] = Header(None),
+):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+    sync_uuid = _validar_sync_uuid(req.producto_sync_uuid)
+
+    raw_b64 = (req.contenido_base64 or "").strip()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="La imagen está vacía.")
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    raw_b64 = re.sub(r"\s+", "", raw_b64)
+
+    try:
+        img_bytes = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="Contenido Base64 de imagen inválido.")
+
+    if not img_bytes:
+        raise HTTPException(status_code=400, detail="La imagen está vacía.")
+    if len(img_bytes) > MAX_IMAGEN_BYTES:
+        mb_max = round(MAX_IMAGEN_BYTES / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"La imagen supera el tamaño máximo permitido ({mb_max} MB).",
+        )
+
+    mime_real, ext = _detectar_imagen(img_bytes)
+    nombre_limpio = os.path.basename((req.nombre_archivo or "").strip()) or f"producto{ext}"
+    nombre_limpio = nombre_limpio[:180]
+    sha256_hex = hashlib.sha256(img_bytes).hexdigest()
+    ahora_ms = int(time.time() * 1000)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO fincco_producto_imagenes
+              (usuario_id, producto_sync_uuid, nombre_archivo, mime_type, contenido, tamano_bytes, sha256, actualizado_en_ms)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+              nombre_archivo = VALUES(nombre_archivo),
+              mime_type = VALUES(mime_type),
+              contenido = VALUES(contenido),
+              tamano_bytes = VALUES(tamano_bytes),
+              sha256 = VALUES(sha256),
+              actualizado_en_ms = VALUES(actualizado_en_ms)
+            """,
+            (uid, sync_uuid, nombre_limpio, mime_real, img_bytes, len(img_bytes), sha256_hex, ahora_ms),
+        )
+    finally:
+        cur.close()
+        conn.close()
+
+    ruta_relativa = _construir_ruta_imagen(uid, sync_uuid, sha256_hex)
+    return {
+        "ok": True,
+        "usuario_id": uid,
+        "producto_sync_uuid": sync_uuid,
+        "imagen_url": ruta_relativa,
+        "url_completa": f"{RENDER_PUBLIC_URL}{ruta_relativa}",
+        "mime_type": mime_real,
+        "tamano_bytes": len(img_bytes),
+        "sha256": sha256_hex,
+        "actualizado_en_ms": ahora_ms,
+    }
+
+
+@app.post("/productos/imagen/eliminar")
+def eliminar_imagen_producto(
+    req: EliminarImagenProductoReq,
+    authorization: Optional[str] = Header(None),
+):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+    sync_uuid = _validar_sync_uuid(req.producto_sync_uuid)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "DELETE FROM fincco_producto_imagenes WHERE usuario_id = %s AND producto_sync_uuid = %s",
+            (uid, sync_uuid),
+        )
+        eliminada = cur.rowcount > 0
+        return {
+            "ok": True,
+            "producto_sync_uuid": sync_uuid,
+            "eliminada": eliminada,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/media/productos/{usuario_id}/{producto_sync_uuid}")
+def obtener_imagen_producto(
+    usuario_id: int,
+    producto_sync_uuid: str,
+    v: str = Query(default=""),
+    sig: str = Query(default=""),
+    if_none_match: Optional[str] = Header(None),
+):
+    sync_uuid = _validar_sync_uuid(producto_sync_uuid)
+    v_limpia = (v or "").strip()
+    sig_limpia = (sig or "").strip()
+    if not v_limpia or not sig_limpia:
+        raise HTTPException(status_code=403, detail="Enlace de imagen inválido.")
+
+    sig_esperada = _firmar_url_imagen(usuario_id, sync_uuid, v_limpia)
+    if not hmac.compare_digest(sig_limpia, sig_esperada):
+        raise HTTPException(status_code=403, detail="Firma de imagen inválida.")
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT mime_type, contenido, sha256
+            FROM fincco_producto_imagenes
+            WHERE usuario_id = %s AND producto_sync_uuid = %s
+            """,
+            (usuario_id, sync_uuid),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Imagen no encontrada.")
+
+        sha256_hex = str(row["sha256"])
+        etag = f'"{sha256_hex}"'
+        if if_none_match and if_none_match.strip() in (etag, sha256_hex):
+            return Response(status_code=304, headers={"ETag": etag})
+
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if sha256_hex.startswith(v_limpia)
+            else "public, max-age=300"
+        )
+        contenido = bytes(row["contenido"])
+        return Response(
+            content=contenido,
+            media_type=str(row["mime_type"] or "image/jpeg"),
+            headers={
+                "ETag": etag,
+                "Cache-Control": cache_control,
+                "Content-Disposition": "inline",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     finally:
         cur.close()
         conn.close()
@@ -1283,7 +1862,7 @@ def marcar_notificaciones_leidas(authorization: Optional[str] = Header(None)):
         cur.execute(
             """
             UPDATE fincco_usuarios
-            SET ultimo_notif_visto_id = GREATEST(ultimo_notif_visto_id, %s)
+            SET ultimo_notif_visto_id = GREATEST(COALESCE(ultimo_notif_visto_id, 0), %s)
             WHERE id = %s
             """,
             (max_id, uid),
@@ -1458,6 +2037,10 @@ def admin_restablecer_password_usuario(
             (nuevo_hash, 1 if es_temp else 0, ahora, req.usuario_id),
         )
         cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND usado = 0",
+            (req.usuario_id,),
+        )
+        cur.execute(
             """
             INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en)
             VALUES (%s, %s, %s, %s)
@@ -1540,6 +2123,8 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str]
         if user["es_admin"]:
             raise HTTPException(status_code=400, detail="No se puede eliminar una cuenta de administrador.")
 
+        cur.execute("DELETE FROM fincco_producto_imagenes WHERE usuario_id = %s", (req.usuario_id,))
+        cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_sync_registros WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_notificaciones WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_respaldos WHERE usuario_id = %s", (req.usuario_id,))
