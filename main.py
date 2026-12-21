@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import binascii
+from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import hmac
 import html
@@ -15,15 +17,23 @@ from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from fastapi import FastAPI, Header, HTTPException, Query, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from database import get_conn
 
 
+def _env_str(name: str, default: str = "") -> str:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    limpio = raw.strip()
+    return limpio if limpio else default
+
+
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
+    raw = _env_str(name)
     if not raw:
         return default
     try:
@@ -32,44 +42,61 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-API_VERSION = "2.2.0"
-app = FastAPI(title="Fincco SaaS API", version=API_VERSION)
+def _env_float(name: str, default: float) -> float:
+    raw = _env_str(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-MP_ACCESS_TOKEN = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "")
-PRECIO_SUSCRIPCION_MXN = float(os.getenv("PRECIO_SUSCRIPCION_MXN", "199.0"))
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env_str(name)
+    if not raw:
+        return default
+    return raw.lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+API_VERSION = "2.2.1"
+
+MP_ACCESS_TOKEN = _env_str("MERCADOPAGO_ACCESS_TOKEN", "")
+PRECIO_SUSCRIPCION_MXN = _env_float("PRECIO_SUSCRIPCION_MXN", 199.0)
 # Esta clave NUNCA va en el APK; solo vive en las variables de entorno de Render
-SERVER_SESSION_SECRET = os.getenv("ADMIN_SECRET_KEY", "CAMBIA_ESTA_CLAVE_EN_RENDER_2026")
-RENDER_PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com").rstrip("/")
-DEFAULT_WHATSAPP_ADMIN = os.getenv("DEFAULT_WHATSAPP_ADMIN", "524438744587")
+SERVER_SESSION_SECRET = _env_str("ADMIN_SECRET_KEY", "CAMBIA_ESTA_CLAVE_EN_RENDER_2026")
+RENDER_PUBLIC_URL = _env_str("RENDER_EXTERNAL_URL", "https://fincco-api.onrender.com").rstrip("/")
+DEFAULT_WHATSAPP_ADMIN = _env_str("DEFAULT_WHATSAPP_ADMIN", "524438744587")
+
+# Configura REQUIRE_STRICT_AUTH=1 en Render en cuanto tu APK envíe Authorization: Bearer
+# en /usuario/estado, /respaldo/*, /pagos/crear-preferencia, /reportes/* y /notificaciones/{id}.
+REQUIRE_STRICT_AUTH = _env_bool("REQUIRE_STRICT_AUTH", False)
 
 # Configuración SMTP para recuperación de contraseña (sin contraseñas en el código)
-SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+SMTP_HOST = _env_str("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = _env_int("SMTP_PORT", 587)
-SMTP_USER = os.getenv("SMTP_USER", "Fincco26@gmail.com").strip()
-SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").replace(" ", "").strip()
-SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER).strip() or SMTP_USER
+SMTP_USER = _env_str("SMTP_USER", "Fincco26@gmail.com")
+SMTP_PASSWORD = (os.getenv("SMTP_PASSWORD") or "").replace(" ", "").strip()
+SMTP_FROM = _env_str("SMTP_FROM", SMTP_USER)
 RECUPERACION_EXPIRA_MINUTOS = max(5, _env_int("RECUPERACION_EXPIRA_MINUTOS", 15))
 MAX_IMAGEN_BYTES = max(256 * 1024, _env_int("MAX_IMAGEN_BYTES", 5 * 1024 * 1024))
+
+# CORS configurable desde Render (ej. "https://tu-panel.com,https://admin.fincco.com")
+CORS_ORIGINS = [
+    o.strip() for o in _env_str("CORS_ORIGINS", "*").split(",") if o.strip()
+] or ["*"]
 
 # Correos admin con permiso para entrar por correo/contraseña
 ADMIN_EMAILS = {
     e.strip().lower()
-    for e in os.getenv("ADMIN_EMAILS", "admin@fincco.com,tony@fincco.com").split(",")
+    for e in _env_str("ADMIN_EMAILS", "admin@fincco.com,tony@fincco.com").split(",")
     if e.strip()
 }
 
 # Client ID(s) de OAuth de Google (separados por coma si hay varios: Web, Android, iOS)
 GOOGLE_CLIENT_IDS = {
     c.strip()
-    for c in os.getenv("GOOGLE_CLIENT_IDS", os.getenv("GOOGLE_CLIENT_ID", "")).split(",")
+    for c in _env_str("GOOGLE_CLIENT_IDS", _env_str("GOOGLE_CLIENT_ID", "")).split(",")
     if c.strip()
 }
 
@@ -88,6 +115,85 @@ TABLAS_SYNC_PERMITIDAS = {
     "cierres_caja",
 }
 
+ESTADOS_SUSCRIPCION_VALIDOS = {
+    "prueba",
+    "activo",
+    "vencido",
+    "suspendido",
+    "cancelado",
+    "inactivo",
+    "pendiente",
+}
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@contextmanager
+def db_cursor(dictionary: bool = False):
+    """Abre conexión/cursor MySQL, hace commit al terminar y rollback ante errores no controlados."""
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(dictionary=dictionary)
+        yield conn, cur
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = int(float(val))
+        return num if num > 0 else default
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _safe_bool_flag(val: Any) -> int:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)):
+        return 1 if int(val) == 1 else 0
+    if isinstance(val, str):
+        return 1 if val.strip().lower() in ("1", "true", "yes", "si", "sí") else 0
+    return 0
+
+
+def _es_duplicate_entry(exc: Exception) -> bool:
+    return getattr(exc, "errno", None) == 1062 or "duplicate entry" in str(exc).lower()
+
+
+def _validar_email(raw: str) -> str:
+    email = (raw or "").strip().lower()
+    if not email or len(email) > 160 or not EMAIL_REGEX.fullmatch(email):
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa un correo electrónico válido.",
+        )
+    return email
+
+
+def _formatear_fecha_corta(val: Any) -> str:
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d")
+    return str(val or "")
+
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
     if salt is None:
@@ -98,6 +204,8 @@ def hash_password(password: str, salt: Optional[str] = None) -> str:
 
 def verify_password(password: str, stored_hash: str) -> bool:
     try:
+        if not stored_hash or "$" not in stored_hash:
+            return False
         salt, _ = stored_hash.split("$", 1)
         return hmac.compare_digest(hash_password(password, salt), stored_hash)
     except Exception:
@@ -145,6 +253,20 @@ def _detectar_imagen(data: bytes) -> Tuple[str, str]:
     )
 
 
+def _etag_coincide(if_none_match: Optional[str], etag: str, sha256_hex: str) -> bool:
+    if not if_none_match:
+        return False
+    for candidato in if_none_match.split(","):
+        limpio = candidato.strip()
+        if limpio == "*":
+            return True
+        if limpio.startswith("W/"):
+            limpio = limpio[2:].strip()
+        if limpio in (etag, sha256_hex):
+            return True
+    return False
+
+
 def _firmar_url_imagen(usuario_id: int, sync_uuid: str, version: str) -> str:
     msg = f"img:{usuario_id}:{sync_uuid}:{version}".encode("utf-8")
     return hmac.new(
@@ -161,10 +283,10 @@ def _construir_ruta_imagen(usuario_id: int, sync_uuid: str, sha256_hex: str) -> 
 
 
 def enviar_correo_recuperacion(destinatario: str, nombre: str, codigo: str) -> None:
-    if not SMTP_PASSWORD:
+    if not SMTP_USER or not SMTP_PASSWORD:
         raise HTTPException(
             status_code=503,
-            detail="Falta configurar SMTP_PASSWORD (contraseña de aplicación de Gmail) en Render.",
+            detail="Falta configurar SMTP_USER / SMTP_PASSWORD (contraseña de aplicación de Gmail) en Render.",
         )
 
     nombre_limpio = (nombre or "Usuario").strip() or "Usuario"
@@ -233,10 +355,14 @@ def crear_token_sesion(usuario_id: int, es_admin: bool, dias_validez: int = 30) 
 
 
 def _decodificar_token(authorization: Optional[str]) -> Dict[str, Any]:
-    if not authorization or not authorization.startswith("Bearer "):
+    if not authorization:
         raise HTTPException(status_code=401, detail="Sesión requerida.")
 
-    token = authorization.removeprefix("Bearer ").strip()
+    partes = authorization.strip().split(None, 1)
+    if len(partes) != 2 or partes[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Sesión requerida.")
+
+    token = partes[1].strip()
     try:
         payload, firma_recibida = token.rsplit(".", 1)
         firma_esperada = hmac.new(
@@ -266,9 +392,7 @@ def verificar_usuario(authorization: Optional[str]) -> Dict[str, Any]:
     info = _decodificar_token(authorization)
     user_id = info["usuario_id"]
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT id, es_admin, estado_suscripcion FROM fincco_usuarios WHERE id = %s",
             (user_id,),
@@ -281,9 +405,16 @@ def verificar_usuario(authorization: Optional[str]) -> Dict[str, Any]:
             "es_admin": bool(row["es_admin"]),
             "estado_suscripcion": row["estado_suscripcion"],
         }
-    finally:
-        cur.close()
-        conn.close()
+
+
+def _autorizar_usuario_legacy(usuario_id: int, authorization: Optional[str]) -> None:
+    """Si llega Bearer lo valida estrictamente. Si falta, solo bloquea cuando REQUIRE_STRICT_AUTH=1."""
+    if authorization:
+        sesion = verificar_usuario(authorization)
+        if sesion["usuario_id"] != usuario_id and not sesion["es_admin"]:
+            raise HTTPException(status_code=403, detail="No tienes permiso para acceder a esta cuenta.")
+    elif REQUIRE_STRICT_AUTH:
+        raise HTTPException(status_code=401, detail="Sesión requerida.")
 
 
 def verificar_admin(authorization: Optional[str]) -> int:
@@ -292,9 +423,7 @@ def verificar_admin(authorization: Optional[str]) -> int:
         raise HTTPException(status_code=403, detail="No tienes permisos de administrador.")
 
     user_id = info["usuario_id"]
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT es_admin FROM fincco_usuarios WHERE id = %s", (user_id,))
         row = cur.fetchone()
         if not row or not row["es_admin"]:
@@ -303,9 +432,6 @@ def verificar_admin(authorization: Optional[str]) -> int:
                 detail="Permisos de administrador revocados en base de datos.",
             )
         return user_id
-    finally:
-        cur.close()
-        conn.close()
 
 
 def agregar_columna_si_no_existe(cur, tabla: str, columna: str, definicion: str) -> bool:
@@ -316,7 +442,8 @@ def agregar_columna_si_no_existe(cur, tabla: str, columna: str, definicion: str)
         """,
         (tabla, columna),
     )
-    if cur.fetchone()[0] == 0:
+    row = cur.fetchone()
+    if (row[0] if row else 0) == 0:
         cur.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
         return True
     return False
@@ -351,7 +478,7 @@ def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
         """,
         (usuario_id, ultimo_visto),
     )
-    no_leidas = int(cur.fetchone()["total"] or 0)
+    no_leidas = int((cur.fetchone() or {}).get("total") or 0)
 
     cur.execute(
         """
@@ -364,7 +491,7 @@ def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
         """,
         (usuario_id,),
     )
-    reportes_no_leidos = int(cur.fetchone()["total"] or 0)
+    reportes_no_leidos = int((cur.fetchone() or {}).get("total") or 0)
 
     return {
         "ultimo_notif_visto_id": ultimo_visto,
@@ -374,10 +501,21 @@ def contar_alertas_usuario(cur, usuario_id: int) -> Dict[str, Any]:
     }
 
 
-def init_db():
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+def _sincronizar_estado_vencidos(cur, ahora: datetime) -> None:
+    cur.execute(
+        """
+        UPDATE fincco_usuarios
+        SET estado_suscripcion = 'vencido'
+        WHERE es_admin = 0
+          AND estado_suscripcion IN ('prueba', 'activo')
+          AND vence_el < %s
+        """,
+        (ahora,),
+    )
+
+
+def init_db() -> None:
+    with db_cursor(dictionary=False) as (_, cur):
         cur.execute("""
             CREATE TABLE IF NOT EXISTS fincco_usuarios (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -553,17 +691,30 @@ def init_db():
                 FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
-    finally:
-        cur.close()
-        conn.close()
 
 
-@app.on_event("startup")
-def startup_event():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if SERVER_SESSION_SECRET == "CAMBIA_ESTA_CLAVE_EN_RENDER_2026":
+        print("AVISO DE SEGURIDAD: Configura ADMIN_SECRET_KEY en Render.")
+    if not REQUIRE_STRICT_AUTH:
+        print("AVISO: REQUIRE_STRICT_AUTH=0 (modo compatible). Actívalo en 1 cuando el APK envíe Bearer en todas las rutas.")
     try:
         init_db()
     except Exception as e:
         print("Aviso al iniciar tablas MySQL:", e)
+    yield
+
+
+app = FastAPI(title="Fincco SaaS API", version=API_VERSION, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials="*" not in CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # --- MODELOS ---
@@ -676,12 +827,9 @@ def root():
 @app.get("/health")
 def health():
     try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT 1")
-        cur.fetchone()
-        cur.close()
-        conn.close()
+        with db_cursor(dictionary=False) as (_, cur):
+            cur.execute("SELECT 1")
+            cur.fetchone()
         return {"status": "healthy", "mysql": "conectado", "version": API_VERSION}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error MySQL: {str(e)}")
@@ -689,17 +837,12 @@ def health():
 
 @app.get("/config/publica")
 def obtener_config_publica():
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         wa = obtener_whatsapp_admin(cur)
         return {
             "whatsapp_admin": wa,
             "whatsapp_url": f"https://wa.me/{wa}",
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- AUTENTICACIÓN (SOLO GOOGLE PARA CLIENTES; CONTRASEÑA SOLO ADMIN) ---
@@ -713,7 +856,7 @@ def registrar_usuario(req: RegistroReq):
 
 @app.post("/auth/google")
 def auth_google(req: GoogleAuthReq):
-    id_token = req.id_token.strip()
+    id_token = (req.id_token or "").strip()
     if not id_token:
         raise HTTPException(status_code=400, detail="Token de Google vacío.")
 
@@ -729,72 +872,90 @@ def auth_google(req: GoogleAuthReq):
             params={"id_token": id_token},
             timeout=10,
         )
-    except Exception:
+    except requests.RequestException:
         raise HTTPException(status_code=502, detail="No se pudo validar el token con Google.")
 
     if r.status_code != 200:
         raise HTTPException(status_code=401, detail="Token de Google inválido o expirado.")
 
-    info = r.json()
+    try:
+        info = r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Respuesta inválida de Google.")
+
     iss = info.get("iss", "")
     aud = info.get("aud", "")
     email_verified = str(info.get("email_verified", "")).lower() == "true"
     email = (info.get("email") or "").strip().lower()
     google_sub = (info.get("sub") or "").strip()
-    nombre = (info.get("name") or (email.split("@")[0] if email else "Cliente")).strip()[:120]
+    nombre = (info.get("name") or "").strip()[:120] or (email.split("@")[0][:120] if email else "Cliente")
+
+    try:
+        exp_ts = int(info.get("exp") or 0)
+    except (ValueError, TypeError):
+        exp_ts = 0
 
     if iss not in ("https://accounts.google.com", "accounts.google.com"):
         raise HTTPException(status_code=401, detail="Emisor de token inválido.")
     if aud not in GOOGLE_CLIENT_IDS:
         raise HTTPException(status_code=401, detail="El token de Google no corresponde a esta app.")
-    if not email or not email_verified:
+    if exp_ts and exp_ts < int(time.time()):
+        raise HTTPException(status_code=401, detail="Token de Google expirado.")
+    if not email or len(email) > 160 or not email_verified:
         raise HTTPException(status_code=401, detail="Tu cuenta de Google debe tener un correo verificado.")
 
     negocio_sugerido = (req.negocio or "").strip()[:150] or "Mi Negocio"
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
         user = cur.fetchone()
         es_nuevo = False
 
         if not user:
-            es_nuevo = True
             es_admin = 1 if email in ADMIN_EMAILS else 0
             vence_el = datetime.now() + timedelta(days=15)
             pwd_random = hash_password(secrets.token_urlsafe(32))
 
-            cur.execute(
-                """
-                INSERT INTO fincco_usuarios
-                  (nombre, negocio, email, password_hash, es_admin, estado_suscripcion, vence_el,
-                   google_sub, auth_provider, password_configurada, password_temporal, ultimo_notif_visto_id)
-                VALUES (%s, %s, %s, %s, %s, 'prueba', %s, %s, 'google', 0, 0, 0)
-                """,
-                (nombre, negocio_sugerido, email, pwd_random, es_admin, vence_el, google_sub),
-            )
-            user_id = cur.lastrowid
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO fincco_usuarios
+                      (nombre, negocio, email, password_hash, es_admin, estado_suscripcion, vence_el,
+                       google_sub, auth_provider, password_configurada, password_temporal, ultimo_notif_visto_id)
+                    VALUES (%s, %s, %s, %s, %s, 'prueba', %s, %s, 'google', 0, 0, 0)
+                    """,
+                    (nombre, negocio_sugerido, email, pwd_random, es_admin, vence_el, google_sub),
+                )
+                user_id = cur.lastrowid
+                es_nuevo = True
 
-            ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
-            cur.execute(
-                "INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en) VALUES (%s, %s, %s, %s)",
-                (
-                    user_id,
-                    "¡Bienvenido a Fincco!",
-                    "Tienes 15 días de prueba activa. Tus ventas y órdenes se sincronizan automáticamente entre tus dispositivos.",
-                    ahora,
-                ),
-            )
+                ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+                cur.execute(
+                    "INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en) VALUES (%s, %s, %s, %s)",
+                    (
+                        user_id,
+                        "¡Bienvenido a Fincco!",
+                        "Tienes 15 días de prueba activa. Tus ventas y órdenes se sincronizan automáticamente entre tus dispositivos.",
+                        ahora,
+                    ),
+                )
 
-            estado = "prueba"
-            negocio_final = negocio_sugerido
-            nombre_final = nombre
-            es_admin_bool = bool(es_admin)
-            password_configurada = False
-            password_temporal = False
-            ultimo_respaldo = "Sin respaldo aún"
-        else:
+                estado = "prueba"
+                negocio_final = negocio_sugerido
+                nombre_final = nombre
+                es_admin_bool = bool(es_admin)
+                password_configurada = False
+                password_temporal = False
+                ultimo_respaldo = "Sin respaldo aún"
+            except Exception as exc:
+                if not _es_duplicate_entry(exc):
+                    raise
+                cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
+                user = cur.fetchone()
+                if not user:
+                    raise
+
+        if user:
             user_id = user["id"]
             if not user.get("google_sub") and google_sub:
                 cur.execute(
@@ -804,7 +965,12 @@ def auth_google(req: GoogleAuthReq):
             vence_el = user["vence_el"]
             estado = user["estado_suscripcion"]
             es_admin_bool = bool(user["es_admin"])
-            if not es_admin_bool and vence_el < datetime.now() and estado != "vencido":
+            if (
+                not es_admin_bool
+                and isinstance(vence_el, datetime)
+                and vence_el < datetime.now()
+                and estado != "vencido"
+            ):
                 estado = "vencido"
                 cur.execute(
                     "UPDATE fincco_usuarios SET estado_suscripcion = 'vencido' WHERE id = %s",
@@ -832,7 +998,7 @@ def auth_google(req: GoogleAuthReq):
                 "email": email,
                 "es_admin": es_admin_bool,
                 "estado_suscripcion": estado,
-                "vence_el": vence_el.strftime("%Y-%m-%d"),
+                "vence_el": _formatear_fecha_corta(vence_el),
                 "ultimo_respaldo": ultimo_respaldo,
                 "password_configurada": password_configurada,
                 "password_temporal": password_temporal,
@@ -842,21 +1008,20 @@ def auth_google(req: GoogleAuthReq):
                 "total_no_leidos": alertas["total_no_leidos"],
             },
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/auth/login")
 def login_usuario(req: LoginReq):
-    email = req.email.strip().lower()
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    email = (req.email or "").strip().lower()
+    password = (req.password or "").strip()
+    if not email or not password:
+        raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
         user = cur.fetchone()
 
-        if not user or not verify_password(req.password.strip(), user["password_hash"]):
+        if not user or not verify_password(password, user["password_hash"]):
             raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
 
         # Solo el administrador puede iniciar sesión escribiendo correo y contraseña
@@ -866,8 +1031,6 @@ def login_usuario(req: LoginReq):
                 detail="Las cuentas de cliente deben iniciar sesión usando el botón de Google.",
             )
 
-        vence_dt: datetime = user["vence_el"]
-        estado = user["estado_suscripcion"]
         cur.execute("SELECT actualizado_en FROM fincco_respaldos WHERE usuario_id = %s", (user["id"],))
         resp = cur.fetchone()
         alertas = contar_alertas_usuario(cur, user["id"])
@@ -882,8 +1045,8 @@ def login_usuario(req: LoginReq):
                 "negocio": user["negocio"],
                 "email": user["email"],
                 "es_admin": True,
-                "estado_suscripcion": estado,
-                "vence_el": vence_dt.strftime("%Y-%m-%d"),
+                "estado_suscripcion": user["estado_suscripcion"],
+                "vence_el": _formatear_fecha_corta(user["vence_el"]),
                 "ultimo_respaldo": resp["actualizado_en"] if resp else "Sin respaldo aún",
                 "password_configurada": True,
                 "password_temporal": bool(user.get("password_temporal") or 0),
@@ -893,9 +1056,6 @@ def login_usuario(req: LoginReq):
                 "total_no_leidos": alertas["total_no_leidos"],
             },
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- CONTRASEÑA ÚNICA (CUENTA + CLAVE DE ENCARGADO) ---
@@ -919,9 +1079,7 @@ def configurar_password_usuario(
             detail="La contraseña no puede superar los 64 caracteres.",
         )
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT password_hash, password_configurada FROM fincco_usuarios WHERE id = %s",
             (uid,),
@@ -967,9 +1125,6 @@ def configurar_password_usuario(
             "password_temporal": False,
             "password_actualizada_en": ahora,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/auth/password/verificar")
@@ -981,9 +1136,7 @@ def verificar_password_usuario(
     uid = sesion["usuario_id"]
     clave = (req.password or "").strip()
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT password_hash, password_configurada FROM fincco_usuarios WHERE id = %s",
             (uid,),
@@ -1008,25 +1161,17 @@ def verificar_password_usuario(
             "password_configurada": True,
             "detail": "" if valida else "Contraseña incorrecta.",
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- RECUPERACIÓN DE CONTRASEÑA POR CÓDIGO DE CORREO ---
 @app.post("/auth/password/recuperar/solicitar")
 def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
-    email = (req.email or "").strip().lower()
-    if not email or "@" not in email or "." not in email.split("@")[-1]:
-        raise HTTPException(
-            status_code=400,
-            detail="Ingresa un correo electrónico válido.",
-        )
+    email = _validar_email(req.email)
 
-    if not SMTP_PASSWORD:
+    if not SMTP_USER or not SMTP_PASSWORD:
         raise HTTPException(
             status_code=503,
-            detail="Falta configurar SMTP_PASSWORD en las variables de entorno de Render para enviar correos.",
+            detail="Falta configurar SMTP_USER / SMTP_PASSWORD en las variables de entorno de Render para enviar correos.",
         )
 
     mensaje_seguro = (
@@ -1034,10 +1179,12 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
         "Revisa tu bandeja de entrada y spam."
     )
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    codigo_id = None
-    try:
+    user_id: Optional[int] = None
+    nombre_usuario = "Usuario"
+    codigo = generar_codigo_recuperacion()
+    codigo_id: Optional[int] = None
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT id, nombre, email FROM fincco_usuarios WHERE email = %s",
             (email,),
@@ -1050,7 +1197,10 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
                 "expira_minutos": RECUPERACION_EXPIRA_MINUTOS,
             }
 
+        user_id = int(user["id"])
+        nombre_usuario = user.get("nombre") or "Usuario"
         ahora_dt = datetime.now()
+
         cur.execute(
             """
             SELECT creado_en
@@ -1059,7 +1209,7 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
             ORDER BY id DESC
             LIMIT 1
             """,
-            (user["id"],),
+            (user_id,),
         )
         ultimo = cur.fetchone()
         if ultimo and isinstance(ultimo.get("creado_en"), datetime):
@@ -1069,43 +1219,35 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
                     detail="Espera un minuto antes de solicitar otra clave única.",
                 )
 
-        # Invalida códigos previos pendientes antes de generar uno nuevo
-        cur.execute(
-            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND usado = 0",
-            (user["id"],),
-        )
-
-        codigo = generar_codigo_recuperacion()
+        # Se guarda inicialmente como usado=1 y solo se activa tras confirmar el envío SMTP.
         codigo_hash = hash_password(codigo)
         expira_en = ahora_dt + timedelta(minutes=RECUPERACION_EXPIRA_MINUTOS)
-
         cur.execute(
             """
             INSERT INTO fincco_codigos_recuperacion
               (usuario_id, email, codigo_hash, expira_en, usado, intentos, creado_en)
-            VALUES (%s, %s, %s, %s, 0, 0, %s)
+            VALUES (%s, %s, %s, %s, 1, 0, %s)
             """,
-            (user["id"], email, codigo_hash, expira_en, ahora_dt),
+            (user_id, email, codigo_hash, expira_en, ahora_dt),
         )
         codigo_id = cur.lastrowid
 
-        enviar_correo_recuperacion(email, user.get("nombre") or "Usuario", codigo)
-        return {
-            "ok": True,
-            "mensaje": mensaje_seguro,
-            "expira_minutos": RECUPERACION_EXPIRA_MINUTOS,
-        }
+    # Envío SMTP fuera de la conexión MySQL para no bloquear el pool
+    try:
+        enviar_correo_recuperacion(email, nombre_usuario, codigo)
     except HTTPException:
         if codigo_id is not None:
             try:
-                cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
+                with db_cursor(dictionary=False) as (_, cur):
+                    cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
             except Exception:
                 pass
         raise
     except Exception as e:
         if codigo_id is not None:
             try:
-                cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
+                with db_cursor(dictionary=False) as (_, cur):
+                    cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
             except Exception:
                 pass
         print(f"[Error SMTP recuperación]: {e}")
@@ -1113,19 +1255,31 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
             status_code=502,
             detail="No se pudo enviar el correo de recuperación. Revisa SMTP_HOST, SMTP_PORT, SMTP_USER y SMTP_PASSWORD en Render.",
         )
-    finally:
-        cur.close()
-        conn.close()
+
+    # Ahora que el correo sí salió, se invalidan códigos anteriores y se activa el nuevo
+    with db_cursor(dictionary=False) as (_, cur):
+        cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE usuario_id = %s AND id != %s AND usado = 0",
+            (user_id, codigo_id),
+        )
+        cur.execute(
+            "UPDATE fincco_codigos_recuperacion SET usado = 0 WHERE id = %s",
+            (codigo_id,),
+        )
+
+    return {
+        "ok": True,
+        "mensaje": mensaje_seguro,
+        "expira_minutos": RECUPERACION_EXPIRA_MINUTOS,
+    }
 
 
 @app.post("/auth/password/recuperar/confirmar")
 def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
-    email = (req.email or "").strip().lower()
+    email = _validar_email(req.email)
     codigo = re.sub(r"\s+", "", req.codigo or "")
     nueva = (req.nueva_password or "").strip()
 
-    if not email or "@" not in email:
-        raise HTTPException(status_code=400, detail="Correo electrónico inválido.")
     if not codigo:
         raise HTTPException(status_code=400, detail="Ingresa la clave única que llegó a tu correo.")
     if len(nueva) < 4:
@@ -1139,9 +1293,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
             detail="La nueva contraseña no puede superar los 64 caracteres.",
         )
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (conn, cur):
         cur.execute("SELECT id FROM fincco_usuarios WHERE email = %s", (email,))
         user = cur.fetchone()
         if not user:
@@ -1170,6 +1322,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
                 "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE id = %s",
                 (reg["id"],),
             )
+            conn.commit()
             raise HTTPException(
                 status_code=400,
                 detail="La clave única expiró. Solicita una nueva.",
@@ -1181,6 +1334,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
                 "UPDATE fincco_codigos_recuperacion SET usado = 1 WHERE id = %s",
                 (reg["id"],),
             )
+            conn.commit()
             raise HTTPException(
                 status_code=429,
                 detail="Demasiados intentos incorrectos. Solicita una nueva clave única.",
@@ -1193,6 +1347,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
                     "UPDATE fincco_codigos_recuperacion SET intentos = %s, usado = 1 WHERE id = %s",
                     (nuevo_intento, reg["id"]),
                 )
+                conn.commit()
                 raise HTTPException(
                     status_code=429,
                     detail="Demasiados intentos incorrectos. Solicita una nueva clave única.",
@@ -1201,6 +1356,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
                 "UPDATE fincco_codigos_recuperacion SET intentos = %s WHERE id = %s",
                 (nuevo_intento, reg["id"]),
             )
+            conn.commit()
             raise HTTPException(status_code=400, detail="Clave única incorrecta.")
 
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
@@ -1239,16 +1395,16 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
             "password_temporal": False,
             "password_actualizada_en": ahora,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.get("/usuario/estado/{usuario_id}")
-def obtener_estado_usuario(usuario_id: int):
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+def obtener_estado_usuario(
+    usuario_id: int,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(usuario_id, authorization)
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             """
             SELECT id, es_admin, estado_suscripcion, vence_el,
@@ -1262,9 +1418,14 @@ def obtener_estado_usuario(usuario_id: int):
         if not user:
             raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
-        vence_dt: datetime = user["vence_el"]
+        vence_dt = user["vence_el"]
         estado = user["estado_suscripcion"]
-        if not user["es_admin"] and vence_dt < datetime.now() and estado != "vencido":
+        if (
+            not user["es_admin"]
+            and isinstance(vence_dt, datetime)
+            and vence_dt < datetime.now()
+            and estado != "vencido"
+        ):
             estado = "vencido"
             cur.execute(
                 "UPDATE fincco_usuarios SET estado_suscripcion = 'vencido' WHERE id = %s",
@@ -1278,7 +1439,7 @@ def obtener_estado_usuario(usuario_id: int):
             "id": user["id"],
             "es_admin": bool(user["es_admin"]),
             "estado_suscripcion": estado,
-            "vence_el": vence_dt.strftime("%Y-%m-%d"),
+            "vence_el": _formatear_fecha_corta(vence_dt),
             "password_configurada": bool(user.get("password_configurada") or 0),
             "password_temporal": bool(user.get("password_temporal") or 0),
             "whatsapp_admin": whatsapp_admin,
@@ -1286,9 +1447,6 @@ def obtener_estado_usuario(usuario_id: int):
             "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
             "total_no_leidos": alertas["total_no_leidos"],
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- IMÁGENES DE PRODUCTOS EN LA NUBE (MYSQL POR CUENTA) ---
@@ -1304,9 +1462,22 @@ def subir_imagen_producto(
     raw_b64 = (req.contenido_base64 or "").strip()
     if not raw_b64:
         raise HTTPException(status_code=400, detail="La imagen está vacía.")
+    if len(raw_b64) > (MAX_IMAGEN_BYTES * 2) + 256:
+        mb_max = round(MAX_IMAGEN_BYTES / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"La imagen supera el tamaño máximo permitido ({mb_max} MB).",
+        )
     if "," in raw_b64 and raw_b64.lower().startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
     raw_b64 = re.sub(r"\s+", "", raw_b64)
+
+    if len(raw_b64) > (MAX_IMAGEN_BYTES * 4 // 3) + 16:
+        mb_max = round(MAX_IMAGEN_BYTES / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"La imagen supera el tamaño máximo permitido ({mb_max} MB).",
+        )
 
     try:
         img_bytes = base64.b64decode(raw_b64, validate=True)
@@ -1323,14 +1494,13 @@ def subir_imagen_producto(
         )
 
     mime_real, ext = _detectar_imagen(img_bytes)
-    nombre_limpio = os.path.basename((req.nombre_archivo or "").strip()) or f"producto{ext}"
+    nombre_raw = (req.nombre_archivo or "").strip()
+    nombre_limpio = (re.split(r"[/\\]", nombre_raw)[-1].strip() if nombre_raw else "") or f"producto{ext}"
     nombre_limpio = nombre_limpio[:180]
     sha256_hex = hashlib.sha256(img_bytes).hexdigest()
     ahora_ms = int(time.time() * 1000)
 
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+    with db_cursor(dictionary=False) as (_, cur):
         cur.execute(
             """
             INSERT INTO fincco_producto_imagenes
@@ -1346,9 +1516,6 @@ def subir_imagen_producto(
             """,
             (uid, sync_uuid, nombre_limpio, mime_real, img_bytes, len(img_bytes), sha256_hex, ahora_ms),
         )
-    finally:
-        cur.close()
-        conn.close()
 
     ruta_relativa = _construir_ruta_imagen(uid, sync_uuid, sha256_hex)
     return {
@@ -1373,22 +1540,16 @@ def eliminar_imagen_producto(
     uid = sesion["usuario_id"]
     sync_uuid = _validar_sync_uuid(req.producto_sync_uuid)
 
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+    with db_cursor(dictionary=False) as (_, cur):
         cur.execute(
             "DELETE FROM fincco_producto_imagenes WHERE usuario_id = %s AND producto_sync_uuid = %s",
             (uid, sync_uuid),
         )
-        eliminada = cur.rowcount > 0
         return {
             "ok": True,
             "producto_sync_uuid": sync_uuid,
-            "eliminada": eliminada,
+            "eliminada": cur.rowcount > 0,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.get("/media/productos/{usuario_id}/{producto_sync_uuid}")
@@ -1399,6 +1560,9 @@ def obtener_imagen_producto(
     sig: str = Query(default=""),
     if_none_match: Optional[str] = Header(None),
 ):
+    if usuario_id <= 0:
+        raise HTTPException(status_code=403, detail="Enlace de imagen inválido.")
+
     sync_uuid = _validar_sync_uuid(producto_sync_uuid)
     v_limpia = (v or "").strip()
     sig_limpia = (sig or "").strip()
@@ -1409,9 +1573,7 @@ def obtener_imagen_producto(
     if not hmac.compare_digest(sig_limpia, sig_esperada):
         raise HTTPException(status_code=403, detail="Firma de imagen inválida.")
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             """
             SELECT mime_type, contenido, sha256
@@ -1426,7 +1588,7 @@ def obtener_imagen_producto(
 
         sha256_hex = str(row["sha256"])
         etag = f'"{sha256_hex}"'
-        if if_none_match and if_none_match.strip() in (etag, sha256_hex):
+        if _etag_coincide(if_none_match, etag, sha256_hex):
             return Response(status_code=304, headers={"ETag": etag})
 
         cache_control = (
@@ -1445,9 +1607,6 @@ def obtener_imagen_producto(
                 "X-Content-Type-Options": "nosniff",
             },
         )
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- SINCRONIZACIÓN MULTI-DISPOSITIVO ---
@@ -1456,9 +1615,7 @@ def sync_resumen(authorization: Optional[str] = Header(None)):
     sesion = verificar_usuario(authorization)
     uid = sesion["usuario_id"]
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             """
             SELECT COALESCE(MAX(servidor_en_ms), 0) AS ultimo_servidor_en_ms,
@@ -1468,17 +1625,14 @@ def sync_resumen(authorization: Optional[str] = Header(None)):
             """,
             (uid,),
         )
-        row = cur.fetchone()
+        row = cur.fetchone() or {}
         return {
             "ok": True,
             "usuario_id": uid,
-            "ultimo_servidor_en_ms": int(row["ultimo_servidor_en_ms"] or 0),
-            "total_registros": int(row["total_registros"] or 0),
+            "ultimo_servidor_en_ms": int(row.get("ultimo_servidor_en_ms") or 0),
+            "total_registros": int(row.get("total_registros") or 0),
             "servidor_en_ms": int(time.time() * 1000),
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/sync/push")
@@ -1491,23 +1645,23 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
     aceptados: Dict[str, List[str]] = {}
     omitidos_por_conflicto: Dict[str, List[str]] = {}
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         for tabla, filas in req.cambios.items():
-            if tabla not in TABLAS_SYNC_PERMITIDAS or not filas:
+            if tabla not in TABLAS_SYNC_PERMITIDAS or not isinstance(filas, list) or not filas:
                 continue
 
             aceptados[tabla] = []
             omitidos_por_conflicto[tabla] = []
 
             for raw in filas:
+                if not isinstance(raw, dict):
+                    continue
                 sync_uuid = str(raw.get("sync_uuid") or "").strip()[:64]
                 if not sync_uuid:
                     continue
 
-                actualizado_ms = int(raw.get("actualizado_en_ms") or servidor_ms)
-                eliminado = 1 if int(raw.get("eliminado") or 0) == 1 else 0
+                actualizado_ms = _safe_int(raw.get("actualizado_en_ms"), servidor_ms)
+                eliminado = _safe_bool_flag(raw.get("eliminado"))
 
                 registro = dict(raw)
                 registro["usuario_id"] = uid
@@ -1554,20 +1708,18 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
                 else:
                     omitidos_por_conflicto[tabla].append(sync_uuid)
 
-        return {
-            "ok": True,
-            "servidor_en_ms": servidor_ms,
-            "aceptados": aceptados,
-            "omitidos_por_conflicto": omitidos_por_conflicto,
-        }
-    finally:
-        cur.close()
-        conn.close()
+    return {
+        "ok": True,
+        "servidor_en_ms": servidor_ms,
+        "aceptados": aceptados,
+        "omitidos_por_conflicto": omitidos_por_conflicto,
+    }
 
 
 @app.get("/sync/pull")
 def sync_pull(
     since_ms: int = Query(default=0, ge=0),
+    after_id: int = Query(default=0, ge=0),
     exclude_device: str = Query(default=""),
     limit: int = Query(default=500, ge=1, le=2000),
     authorization: Optional[str] = Header(None),
@@ -1576,14 +1728,39 @@ def sync_pull(
     uid = sesion["usuario_id"]
     exclude = exclude_device.strip()[:64]
     query_since = max(0, since_ms - 2000) if since_ms > 0 else 0
+    now_ms = int(time.time() * 1000)
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
-        if exclude:
+    with db_cursor(dictionary=True) as (_, cur):
+        if after_id > 0:
+            if exclude:
+                cur.execute(
+                    """
+                    SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                    FROM fincco_sync_registros
+                    WHERE usuario_id = %s
+                      AND (servidor_en_ms > %s OR (servidor_en_ms = %s AND id > %s))
+                      AND device_id != %s
+                    ORDER BY servidor_en_ms ASC, id ASC
+                    LIMIT %s
+                    """,
+                    (uid, since_ms, since_ms, after_id, exclude, limit + 1),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                    FROM fincco_sync_registros
+                    WHERE usuario_id = %s
+                      AND (servidor_en_ms > %s OR (servidor_en_ms = %s AND id > %s))
+                    ORDER BY servidor_en_ms ASC, id ASC
+                    LIMIT %s
+                    """,
+                    (uid, since_ms, since_ms, after_id, limit + 1),
+                )
+        elif exclude:
             cur.execute(
                 """
-                SELECT tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
                 FROM fincco_sync_registros
                 WHERE usuario_id = %s AND servidor_en_ms >= %s AND device_id != %s
                 ORDER BY servidor_en_ms ASC, id ASC
@@ -1594,7 +1771,7 @@ def sync_pull(
         else:
             cur.execute(
                 """
-                SELECT tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
                 FROM fincco_sync_registros
                 WHERE usuario_id = %s AND servidor_en_ms >= %s
                 ORDER BY servidor_en_ms ASC, id ASC
@@ -1608,84 +1785,174 @@ def sync_pull(
         if hay_mas:
             filas = filas[:limit]
 
+        cursor_override_ms: Optional[int] = None
+
+        # Evita bucles infinitos en clientes que solo envían since_ms (sin after_id)
+        # cuando hay >limit registros dentro de una ventana de 2000 ms.
+        if after_id == 0 and hay_mas and filas:
+            orig_last_ts = int(filas[-1]["servidor_en_ms"] or 0)
+            orig_last_id = int(filas[-1]["id"])
+            cutoff_ms = orig_last_ts + 2000
+            extra_limit = 2500
+
+            if exclude:
+                cur.execute(
+                    """
+                    SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                    FROM fincco_sync_registros
+                    WHERE usuario_id = %s
+                      AND ((servidor_en_ms = %s AND id > %s) OR (servidor_en_ms > %s AND servidor_en_ms <= %s))
+                      AND device_id != %s
+                    ORDER BY servidor_en_ms ASC, id ASC
+                    LIMIT %s
+                    """,
+                    (uid, orig_last_ts, orig_last_id, orig_last_ts, cutoff_ms, exclude, extra_limit + 1),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms
+                    FROM fincco_sync_registros
+                    WHERE usuario_id = %s
+                      AND ((servidor_en_ms = %s AND id > %s) OR (servidor_en_ms > %s AND servidor_en_ms <= %s))
+                    ORDER BY servidor_en_ms ASC, id ASC
+                    LIMIT %s
+                    """,
+                    (uid, orig_last_ts, orig_last_id, orig_last_ts, cutoff_ms, extra_limit + 1),
+                )
+            extra = cur.fetchall()
+            if len(extra) <= extra_limit:
+                filas.extend(extra)
+                if exclude:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM fincco_sync_registros
+                        WHERE usuario_id = %s AND servidor_en_ms > %s AND device_id != %s
+                        LIMIT 1
+                        """,
+                        (uid, cutoff_ms, exclude),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM fincco_sync_registros
+                        WHERE usuario_id = %s AND servidor_en_ms > %s
+                        LIMIT 1
+                        """,
+                        (uid, cutoff_ms),
+                    )
+                hay_mas = cur.fetchone() is not None
+                if hay_mas:
+                    cursor_override_ms = cutoff_ms + 1
+            else:
+                filas.extend(extra[:extra_limit])
+                hay_mas = True
+
         cambios: Dict[str, List[Dict[str, Any]]] = {}
         max_servidor_ms = since_ms
+        last_id = 0
 
         for f in filas:
+            last_id = int(f["id"])
+            srv_ms = int(f["servidor_en_ms"] or 0)
+            if srv_ms > max_servidor_ms:
+                max_servidor_ms = srv_ms
+
             tabla = f["tabla"]
             if tabla not in TABLAS_SYNC_PERMITIDAS:
                 continue
             try:
                 datos = json.loads(f["datos_json"])
+                if not isinstance(datos, dict):
+                    continue
             except Exception:
                 continue
+
             datos["sync_uuid"] = f["sync_uuid"]
             datos["eliminado"] = int(f["eliminado"] or 0)
             datos["actualizado_en_ms"] = int(f["actualizado_en_ms"] or 0)
-            datos["servidor_en_ms"] = int(f["servidor_en_ms"] or 0)
+            datos["servidor_en_ms"] = srv_ms
             cambios.setdefault(tabla, []).append(datos)
-            if int(f["servidor_en_ms"] or 0) > max_servidor_ms:
-                max_servidor_ms = int(f["servidor_en_ms"])
 
-        cursor_ms = max_servidor_ms if hay_mas else max(int(time.time() * 1000), max_servidor_ms)
+        if cursor_override_ms is not None:
+            cursor_ms = cursor_override_ms
+        elif hay_mas:
+            cursor_ms = max_servidor_ms
+        else:
+            cursor_ms = max(now_ms, max_servidor_ms)
+
         return {
             "ok": True,
             "servidor_en_ms": cursor_ms,
             "hay_mas": hay_mas,
+            "next_after_id": last_id if hay_mas else 0,
             "cambios": cambios,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- RESPALDO EN LA NUBE (MYSQL) ---
 @app.post("/respaldo/guardar")
-def guardar_respaldo(req: RespaldoReq):
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+def guardar_respaldo(
+    req: RespaldoReq,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(req.usuario_id, authorization)
+    datos_json = req.datos_json or ""
+    if not datos_json.strip():
+        raise HTTPException(status_code=400, detail="El respaldo está vacío.")
+    fecha_local = (req.fecha_local or "").strip()[:40] or datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    with db_cursor(dictionary=False) as (_, cur):
+        cur.execute("SELECT id FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
         cur.execute(
             """
             INSERT INTO fincco_respaldos (usuario_id, datos_json, actualizado_en)
             VALUES (%s, %s, %s)
             ON DUPLICATE KEY UPDATE datos_json = VALUES(datos_json), actualizado_en = VALUES(actualizado_en)
             """,
-            (req.usuario_id, req.datos_json, req.fecha_local),
+            (req.usuario_id, datos_json, fecha_local),
         )
-        return {"ok": True, "actualizado_en": req.fecha_local}
-    finally:
-        cur.close()
-        conn.close()
+        return {"ok": True, "actualizado_en": fecha_local}
 
 
 @app.get("/respaldo/obtener/{usuario_id}")
-def obtener_respaldo(usuario_id: int):
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+def obtener_respaldo(
+    usuario_id: int,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(usuario_id, authorization)
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT datos_json, actualizado_en FROM fincco_respaldos WHERE usuario_id = %s", (usuario_id,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="No hay respaldo guardado en la nube para esta cuenta.")
         return row
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- MERCADO PAGO ---
 @app.post("/pagos/crear-preferencia")
-def crear_preferencia_mp(req: CrearPagoReq):
+def crear_preferencia_mp(
+    req: CrearPagoReq,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(req.usuario_id, authorization)
+
     if not MP_ACCESS_TOKEN:
         raise HTTPException(
             status_code=503,
             detail="Falta configurar MERCADOPAGO_ACCESS_TOKEN en las variables de entorno de Render.",
         )
+    if PRECIO_SUSCRIPCION_MXN <= 0:
+        raise HTTPException(
+            status_code=500,
+            detail="PRECIO_SUSCRIPCION_MXN debe ser mayor a 0.",
+        )
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT id, email, negocio FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
         user = cur.fetchone()
         if not user:
@@ -1698,9 +1965,6 @@ def crear_preferencia_mp(req: CrearPagoReq):
             "INSERT INTO fincco_pagos (usuario_id, referencia_externa, monto, estado, creado_en) VALUES (%s, %s, %s, 'pendiente', %s)",
             (req.usuario_id, ref, PRECIO_SUSCRIPCION_MXN, ahora),
         )
-    finally:
-        cur.close()
-        conn.close()
 
     payload = {
         "items": [
@@ -1716,106 +1980,189 @@ def crear_preferencia_mp(req: CrearPagoReq):
         "notification_url": f"{RENDER_PUBLIC_URL}/pagos/webhook",
     }
 
-    r = requests.post(
-        "https://api.mercadopago.com/checkout/preferences",
-        headers={
-            "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=15,
-    )
+    try:
+        r = requests.post(
+            "https://api.mercadopago.com/checkout/preferences",
+            headers={
+                "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="No se pudo conectar con Mercado Pago.")
 
     if r.status_code not in (200, 201):
         raise HTTPException(status_code=502, detail=f"Error Mercado Pago: {r.text}")
 
-    data = r.json()
+    try:
+        data = r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Respuesta inválida de Mercado Pago.")
+
+    init_point = data.get("init_point")
+    if not init_point:
+        raise HTTPException(status_code=502, detail="Mercado Pago no devolvió enlace de pago.")
+
     return {
-        "init_point": data.get("init_point"),
+        "init_point": init_point,
         "referencia": ref,
         "monto": PRECIO_SUSCRIPCION_MXN,
     }
 
 
-@app.post("/pagos/webhook")
-def webhook_mercadopago(body: dict):
-    payment_id = body.get("data", {}).get("id") if isinstance(body.get("data"), dict) else None
-    if not payment_id or not MP_ACCESS_TOKEN:
+def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
+    try:
+        r = requests.get(
+            f"https://api.mercadopago.com/v1/payments/{payment_id_str}",
+            headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="Error temporal al consultar pago en Mercado Pago.")
+
+    if r.status_code != 200:
         return {"received": True}
 
-    r = requests.get(
-        f"https://api.mercadopago.com/v1/payments/{payment_id}",
-        headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
-        timeout=15,
-    )
-    if r.status_code == 200:
+    try:
         pago = r.json()
-        if pago.get("status") == "approved":
-            ref = pago.get("external_reference", "")
-            conn = get_conn()
-            cur = conn.cursor(dictionary=True)
-            try:
-                cur.execute("SELECT * FROM fincco_pagos WHERE referencia_externa = %s", (ref,))
-                reg = cur.fetchone()
-                if reg and reg["estado"] != "aprobado":
-                    cur.execute(
-                        "UPDATE fincco_pagos SET estado = 'aprobado', mp_payment_id = %s WHERE id = %s",
-                        (str(payment_id), reg["id"]),
-                    )
-                    cur.execute("SELECT vence_el FROM fincco_usuarios WHERE id = %s", (reg["usuario_id"],))
-                    u = cur.fetchone()
-                    base = u["vence_el"] if u and u["vence_el"] > datetime.now() else datetime.now()
-                    nueva_fecha = base + timedelta(days=30)
-                    cur.execute(
-                        "UPDATE fincco_usuarios SET estado_suscripcion = 'activo', vence_el = %s WHERE id = %s",
-                        (nueva_fecha, reg["usuario_id"]),
-                    )
-            finally:
-                cur.close()
-                conn.close()
+    except ValueError:
+        return {"received": True}
+
+    if pago.get("status") != "approved":
+        return {"received": True}
+
+    currency = str(pago.get("currency_id") or "MXN").upper()
+    if currency != "MXN":
+        return {"received": True}
+
+    ref = str(pago.get("external_reference") or "").strip()
+    if not ref:
+        return {"received": True}
+
+    try:
+        monto_pagado = float(pago.get("transaction_amount") or 0)
+    except (ValueError, TypeError):
+        monto_pagado = 0.0
+
+    with db_cursor(dictionary=True) as (_, cur):
+        cur.execute("SELECT * FROM fincco_pagos WHERE referencia_externa = %s", (ref,))
+        reg = cur.fetchone()
+        if not reg:
+            return {"received": True}
+
+        if monto_pagado + 0.01 < float(reg["monto"]):
+            print(f"[MP Webhook] Monto insuficiente para {ref}: pagado={monto_pagado}, esperado={reg['monto']}")
+            return {"received": True}
+
+        # Update atómico para evitar acreditar +30 días dos veces ante webhooks duplicados
+        cur.execute(
+            """
+            UPDATE fincco_pagos
+            SET estado = 'aprobado', mp_payment_id = %s
+            WHERE id = %s AND estado != 'aprobado'
+            """,
+            (payment_id_str, reg["id"]),
+        )
+        if cur.rowcount == 1:
+            cur.execute("SELECT vence_el FROM fincco_usuarios WHERE id = %s", (reg["usuario_id"],))
+            u = cur.fetchone()
+            ahora = datetime.now()
+            base = u["vence_el"] if u and isinstance(u.get("vence_el"), datetime) and u["vence_el"] > ahora else ahora
+            nueva_fecha = base + timedelta(days=30)
+            cur.execute(
+                "UPDATE fincco_usuarios SET estado_suscripcion = 'activo', vence_el = %s WHERE id = %s",
+                (nueva_fecha, reg["usuario_id"]),
+            )
 
     return {"received": True}
 
 
+@app.post("/pagos/webhook")
+async def webhook_mercadopago(request: Request):
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+
+    qp = request.query_params
+    evento_tipo = str(
+        body.get("type")
+        or body.get("topic")
+        or qp.get("type")
+        or qp.get("topic")
+        or ""
+    ).strip().lower()
+
+    if evento_tipo and evento_tipo not in ("payment", "payments"):
+        return {"received": True}
+
+    data_obj = body.get("data")
+    payment_id = (
+        (data_obj.get("id") if isinstance(data_obj, dict) else None)
+        or qp.get("data.id")
+        or qp.get("id")
+        or body.get("resource")
+    )
+    if isinstance(payment_id, str) and "/payments/" in payment_id:
+        payment_id = payment_id.rstrip("/").split("/")[-1]
+
+    payment_id_str = str(payment_id).strip() if payment_id is not None else ""
+    if not payment_id_str or not re.fullmatch(r"\d+", payment_id_str) or not MP_ACCESS_TOKEN:
+        return {"received": True}
+
+    return await asyncio.to_thread(_procesar_webhook_mp, payment_id_str)
+
+
 # --- REPORTES Y NOTIFICACIONES ---
 @app.post("/reportes/crear")
-def crear_reporte(req: ReporteReq):
-    asunto = req.asunto.strip()
-    mensaje = req.mensaje.strip()
+def crear_reporte(
+    req: ReporteReq,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(req.usuario_id, authorization)
+
+    asunto = (req.asunto or "").strip()[:180]
+    mensaje = (req.mensaje or "").strip()
     if not asunto or not mensaje:
         raise HTTPException(status_code=400, detail="Escribe el asunto y el mensaje.")
 
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+    with db_cursor(dictionary=False) as (_, cur):
+        cur.execute("SELECT id FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
             "INSERT INTO fincco_reportes (usuario_id, asunto, mensaje, creado_en, respuesta_leida) VALUES (%s, %s, %s, %s, 0)",
             (req.usuario_id, asunto, mensaje, ahora),
         )
         return {"ok": True}
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.get("/reportes/usuario/{usuario_id}")
-def listar_reportes_usuario(usuario_id: int):
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+def listar_reportes_usuario(
+    usuario_id: int,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(usuario_id, authorization)
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT * FROM fincco_reportes WHERE usuario_id = %s ORDER BY id DESC", (usuario_id,))
         return {"reportes": cur.fetchall()}
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.get("/notificaciones/{usuario_id}")
-def listar_notificaciones(usuario_id: int):
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+def listar_notificaciones(
+    usuario_id: int,
+    authorization: Optional[str] = Header(None),
+):
+    _autorizar_usuario_legacy(usuario_id, authorization)
+
+    with db_cursor(dictionary=True) as (_, cur):
         alertas = contar_alertas_usuario(cur, usuario_id)
         ultimo_visto = alertas["ultimo_notif_visto_id"]
 
@@ -1836,9 +2183,6 @@ def listar_notificaciones(usuario_id: int):
             "total_no_leidos": alertas["total_no_leidos"],
             "whatsapp_admin": whatsapp_admin,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/notificaciones/marcar-leidas")
@@ -1846,9 +2190,7 @@ def marcar_notificaciones_leidas(authorization: Optional[str] = Header(None)):
     sesion = verificar_usuario(authorization)
     uid = sesion["usuario_id"]
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             """
             SELECT COALESCE(MAX(id), 0) AS max_id
@@ -1857,7 +2199,7 @@ def marcar_notificaciones_leidas(authorization: Optional[str] = Header(None)):
             """,
             (uid,),
         )
-        max_id = int(cur.fetchone()["max_id"] or 0)
+        max_id = int((cur.fetchone() or {}).get("max_id") or 0)
 
         cur.execute(
             """
@@ -1885,18 +2227,16 @@ def marcar_notificaciones_leidas(authorization: Optional[str] = Header(None)):
             "reportes_respondidos_no_leidos": 0,
             "total_no_leidos": 0,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 # --- PANEL ADMIN SAAS (PROTEGIDO POR SESIÓN DE ADMINISTRADOR) ---
 @app.get("/admin/dashboard")
 def admin_dashboard(authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+
+    with db_cursor(dictionary=True) as (_, cur):
+        _sincronizar_estado_vencidos(cur, datetime.now())
+
         cur.execute("""
             SELECT u.id, u.nombre, u.negocio, u.email, u.es_admin, u.estado_suscripcion, u.vence_el,
                    u.auth_provider, u.password_configurada, u.password_temporal, u.password_actualizada_en,
@@ -1907,8 +2247,7 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
         """)
         usuarios = cur.fetchall()
         for u in usuarios:
-            if isinstance(u["vence_el"], datetime):
-                u["vence_el"] = u["vence_el"].strftime("%Y-%m-%d")
+            u["vence_el"] = _formatear_fecha_corta(u["vence_el"])
             u["es_admin"] = bool(u["es_admin"])
             u["password_configurada"] = bool(u.get("password_configurada") or 0)
             u["password_temporal"] = bool(u.get("password_temporal") or 0)
@@ -1916,7 +2255,7 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
             u["ultimo_respaldo"] = u["ultimo_respaldo"] or "Sin respaldo"
 
         cur.execute("SELECT COALESCE(SUM(monto), 0) AS total FROM fincco_pagos WHERE estado = 'aprobado'")
-        ingresos = float(cur.fetchone()["total"])
+        ingresos = float((cur.fetchone() or {}).get("total") or 0)
 
         cur.execute("""
             SELECT rep.*, u.nombre AS cliente_nombre, u.negocio AS cliente_negocio, u.email AS cliente_email
@@ -1945,9 +2284,6 @@ def admin_dashboard(authorization: Optional[str] = Header(None)):
             "usuarios": usuarios,
             "reportes": reportes,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/config/whatsapp")
@@ -1964,9 +2300,7 @@ def admin_actualizar_whatsapp(
         )
 
     ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+    with db_cursor(dictionary=False) as (_, cur):
         cur.execute(
             """
             INSERT INTO fincco_config_global (clave, valor, actualizado_en)
@@ -1981,9 +2315,6 @@ def admin_actualizar_whatsapp(
             "whatsapp_url": f"https://wa.me/{limpio}",
             "actualizado_en": ahora,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/usuario/password")
@@ -2012,9 +2343,7 @@ def admin_restablecer_password_usuario(
         pwd_final = manual
         es_temp = bool(req.es_temporal)
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT id, email FROM fincco_usuarios WHERE id = %s",
             (req.usuario_id,),
@@ -2061,17 +2390,16 @@ def admin_restablecer_password_usuario(
             "password_temporal": es_temp,
             "password_actualizada_en": ahora,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/usuario/estado")
 def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    estado_req = (req.estado_suscripcion or "").strip().lower()
+    if estado_req and estado_req not in ESTADOS_SUSCRIPCION_VALIDOS:
+        raise HTTPException(status_code=400, detail="Estado de suscripción inválido.")
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT vence_el, estado_suscripcion, es_admin FROM fincco_usuarios WHERE id = %s",
             (req.usuario_id,),
@@ -2081,19 +2409,21 @@ def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str]
             raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
         ahora = datetime.now()
+        vence_actual = u["vence_el"] if isinstance(u["vence_el"], datetime) else ahora
+
         if req.dias_extra > 0:
-            base = u["vence_el"] if u["vence_el"] > ahora else ahora
+            base = vence_actual if vence_actual > ahora else ahora
             nueva_fecha = base + timedelta(days=req.dias_extra)
-            nuevo_estado = req.estado_suscripcion or "activo"
+            nuevo_estado = estado_req or "activo"
         elif req.dias_extra < 0:
-            nueva_fecha = u["vence_el"] + timedelta(days=req.dias_extra)
+            nueva_fecha = vence_actual + timedelta(days=req.dias_extra)
             if not u["es_admin"] and nueva_fecha <= ahora:
                 nuevo_estado = "vencido"
             else:
-                nuevo_estado = req.estado_suscripcion or u["estado_suscripcion"]
+                nuevo_estado = estado_req or u["estado_suscripcion"]
         else:
-            nueva_fecha = u["vence_el"]
-            nuevo_estado = req.estado_suscripcion
+            nueva_fecha = vence_actual
+            nuevo_estado = estado_req or u["estado_suscripcion"]
 
         cur.execute(
             "UPDATE fincco_usuarios SET estado_suscripcion = %s, vence_el = %s WHERE id = %s",
@@ -2104,17 +2434,13 @@ def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str]
             "vence_el": nueva_fecha.strftime("%Y-%m-%d"),
             "estado_suscripcion": nuevo_estado,
         }
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/usuario/eliminar")
 def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT id, es_admin FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
         user = cur.fetchone()
         if not user:
@@ -2133,21 +2459,16 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str]
         cur.execute("DELETE FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
 
         return {"ok": True, "mensaje": f"Usuario #{req.usuario_id} eliminado correctamente."}
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/reportes/responder")
 def admin_responder_reporte(req: ResponderReporteReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
-    respuesta = req.respuesta_admin.strip()
+    respuesta = (req.respuesta_admin or "").strip()
     if not respuesta:
         raise HTTPException(status_code=400, detail="La respuesta no puede estar vacía.")
 
-    conn = get_conn()
-    cur = conn.cursor(dictionary=True)
-    try:
+    with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
             "SELECT id, usuario_id, asunto FROM fincco_reportes WHERE id = %s",
             (req.reporte_id,),
@@ -2181,29 +2502,26 @@ def admin_responder_reporte(req: ResponderReporteReq, authorization: Optional[st
             ),
         )
         return {"ok": True}
-    finally:
-        cur.close()
-        conn.close()
 
 
 @app.post("/admin/notificaciones/enviar")
 def admin_enviar_notificacion(req: NotificacionAdminReq, authorization: Optional[str] = Header(None)):
     verificar_admin(authorization)
-    titulo = req.titulo.strip()
-    mensaje = req.mensaje.strip()
+    titulo = (req.titulo or "").strip()[:160]
+    mensaje = (req.mensaje or "").strip()
     if not titulo or not mensaje:
         raise HTTPException(status_code=400, detail="El título y el mensaje son obligatorios.")
 
     destino_id = None if not req.usuario_id else req.usuario_id
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
+    with db_cursor(dictionary=False) as (_, cur):
+        if destino_id is not None:
+            cur.execute("SELECT id FROM fincco_usuarios WHERE id = %s", (destino_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="Usuario destino no encontrado.")
+
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
             "INSERT INTO fincco_notificaciones (usuario_id, titulo, mensaje, creado_en) VALUES (%s, %s, %s, %s)",
             (destino_id, titulo, mensaje, ahora),
         )
         return {"ok": True}
-    finally:
-        cur.close()
-        conn.close()
