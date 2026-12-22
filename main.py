@@ -2,19 +2,22 @@ import asyncio
 import base64
 import binascii
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from email.message import EmailMessage
 import hashlib
 import hmac
 import html
 import json
+import math
 import os
 import re
 import secrets
 import smtplib
 import ssl
 import time
-from datetime import datetime, timedelta
-from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
@@ -59,7 +62,8 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in ("1", "true", "yes", "on", "si", "sí")
 
 
-API_VERSION = "2.2.2"
+API_VERSION = "2.3.0"
+PULL_OVERLAP_MS = 2000
 
 MP_ACCESS_TOKEN = _env_str("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = _env_float("PRECIO_SUSCRIPCION_MXN", 199.0)
@@ -168,18 +172,232 @@ def db_cursor(dictionary: bool = False):
 def _safe_int(val: Any, default: int) -> int:
     if val is None or isinstance(val, bool):
         return default
+    if isinstance(val, int):
+        return val if val > 0 else default
     try:
-        num = int(float(val))
+        raw = str(val).strip().replace(",", ".")
+        if not raw:
+            return default
+        if re.fullmatch(r"-?\d+", raw):
+            num = int(raw)
+        else:
+            num_f = float(raw)
+            if not math.isfinite(num_f):
+                return default
+            num = int(round(num_f))
         return num if num > 0 else default
     except (ValueError, TypeError, OverflowError):
         return default
+
+
+def _safe_int_signed(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        raw = str(val).strip().replace(",", ".")
+        if not raw:
+            return default
+        if re.fullmatch(r"-?\d+", raw):
+            return int(raw)
+        num_f = float(raw)
+        if not math.isfinite(num_f):
+            return default
+        return int(round(num_f))
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        if isinstance(val, str):
+            val = val.strip().replace(",", ".")
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _a_centavos(val: float) -> int:
+    if not math.isfinite(val):
+        return 0
+    try:
+        dec = Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return int(dec * 100)
+    except (InvalidOperation, ValueError, OverflowError):
+        return 0
+
+
+def _leer_centavos_sync(row: Dict[str, Any], col_cent: str, col_double: str) -> int:
+    raw_double = _safe_float(row.get(col_double), 0.0)
+    has_cent = col_cent in row and row.get(col_cent) is not None
+    if has_cent:
+        raw_cent = _safe_int_signed(row.get(col_cent), 0)
+        if raw_cent != 0 or raw_double == 0.0:
+            return raw_cent
+    return _a_centavos(raw_double)
+
+
+def _normalizar_texto(raw: str) -> str:
+    sin_acentos = "".join(
+        ch for ch in unicodedata.normalize("NFKD", raw or "")
+        if not unicodedata.combining(ch)
+    )
+    return sin_acentos.lower().strip()
+
+
+def _es_gasto_fijo_unico(frecuencia: str) -> bool:
+    return "unic" in _normalizar_texto(frecuencia)
+
+
+def _equivalente_mensual_gasto_fijo(monto: float, frecuencia: str) -> float:
+    f = _normalizar_texto(frecuencia)
+    if not f or "mensual" in f or f == "mes" or "cada mes" in f:
+        return monto
+    if "diar" in f:
+        return monto * 30.0
+    if "seman" in f:
+        return monto * (52.0 / 12.0)
+    if "quinc" in f:
+        return monto * 2.0
+    if "bimest" in f:
+        return monto / 2.0
+    if "anual" in f or f == "ano":
+        return monto / 12.0
+    if "unic" in f:
+        return 0.0
+    return monto
+
+
+def _sanitizar_json_valor(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {str(k): _sanitizar_json_valor(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitizar_json_valor(item) for item in val]
+    return val
+
+
+def _es_url_imagen_valida(raw: str) -> bool:
+    lower = (raw or "").strip().lower()
+    return (
+        lower.startswith("http://")
+        or lower.startswith("https://")
+        or lower.startswith("/media/")
+    )
+
+
+def _normalizar_gasto_fijo_sync(registro: Dict[str, Any]) -> None:
+    if "concepto" in registro and registro.get("concepto") is not None:
+        concepto = str(registro["concepto"]).strip()
+        registro["concepto"] = concepto if concepto else "Gasto fijo"
+    if "categoria" in registro and registro.get("categoria") is not None:
+        registro["categoria"] = str(registro["categoria"]).strip() or "Otro"
+    if "notas" in registro and registro.get("notas") is not None:
+        registro["notas"] = str(registro["notas"]).strip()
+
+    if "dia_pago" in registro:
+        raw_dia = registro.get("dia_pago")
+        if raw_dia is None or str(raw_dia).strip() == "":
+            registro["dia_pago"] = None
+        else:
+            dia = _safe_int_signed(raw_dia, -1)
+            registro["dia_pago"] = dia if 1 <= dia <= 31 else None
+
+    trae_frec = (
+        "frecuencia" in registro
+        and registro.get("frecuencia") is not None
+        and str(registro["frecuencia"]).strip() != ""
+    )
+    frec = str(registro["frecuencia"]).strip() if trae_frec else ""
+    if trae_frec:
+        registro["frecuencia"] = frec
+
+    trae_base = (
+        ("monto_centavos" in registro and registro.get("monto_centavos") is not None)
+        or ("monto" in registro and registro.get("monto") is not None)
+    )
+    trae_mensual = (
+        ("monto_mensual_centavos" in registro and registro.get("monto_mensual_centavos") is not None)
+        or ("monto_mensual" in registro and registro.get("monto_mensual") is not None)
+    )
+
+    if trae_frec and _es_gasto_fijo_unico(frec):
+        registro["monto_mensual_centavos"] = 0
+        registro["monto_mensual"] = 0.0
+        if trae_base:
+            base_cent = _leer_centavos_sync(registro, "monto_centavos", "monto")
+            registro["monto_centavos"] = max(0, base_cent)
+            registro["monto"] = max(0, base_cent) / 100.0
+        return
+
+    if trae_base:
+        base_cent = _leer_centavos_sync(registro, "monto_centavos", "monto")
+        if base_cent > 0:
+            base_val = base_cent / 100.0
+            registro["monto_centavos"] = base_cent
+            registro["monto"] = base_val
+            if trae_frec:
+                eq_cent = _a_centavos(_equivalente_mensual_gasto_fijo(base_val, frec))
+                registro["monto_mensual_centavos"] = eq_cent
+                registro["monto_mensual"] = eq_cent / 100.0
+            elif trae_mensual:
+                eq_cent = max(0, _leer_centavos_sync(registro, "monto_mensual_centavos", "monto_mensual"))
+                registro["monto_mensual_centavos"] = eq_cent
+                registro["monto_mensual"] = eq_cent / 100.0
+        elif trae_mensual:
+            eq_cent = max(0, _leer_centavos_sync(registro, "monto_mensual_centavos", "monto_mensual"))
+            if eq_cent > 0:
+                # Cliente legacy envió monto=0 junto con monto_mensual>0: conserva monto_mensual sin pisar base
+                registro["monto_mensual_centavos"] = eq_cent
+                registro["monto_mensual"] = eq_cent / 100.0
+                registro.pop("monto", None)
+                registro.pop("monto_centavos", None)
+            else:
+                registro["monto_centavos"] = 0
+                registro["monto"] = 0.0
+                registro["monto_mensual_centavos"] = 0
+                registro["monto_mensual"] = 0.0
+        else:
+            registro["monto_centavos"] = 0
+            registro["monto"] = 0.0
+        return
+
+    # Cliente/registro legacy sin `monto` ni `monto_centavos`: NO inventar esas columnas ni `frecuencia`
+    if trae_mensual:
+        eq_cent = max(0, _leer_centavos_sync(registro, "monto_mensual_centavos", "monto_mensual"))
+        registro["monto_mensual_centavos"] = eq_cent
+        registro["monto_mensual"] = eq_cent / 100.0
+
+
+def _normalizar_registro_sync(tabla: str, registro: Dict[str, Any]) -> None:
+    if tabla == "productos_venta":
+        registro.pop("imagen_pendiente_sync", None)
+        if "imagen_path" in registro:
+            path_val = str(registro.get("imagen_path") or "").strip()
+            if not _es_url_imagen_valida(path_val):
+                registro.pop("imagen_path", None)
+    elif tabla == "almacen":
+        if "stock_minimo" in registro:
+            raw_min = registro.get("stock_minimo")
+            if raw_min is None or str(raw_min).strip() == "":
+                registro["stock_minimo"] = None
+            else:
+                parsed_min = _safe_float(raw_min, -1.0)
+                registro["stock_minimo"] = parsed_min if parsed_min > 0 else None
+    elif tabla == "gastos_fijos":
+        _normalizar_gasto_fijo_sync(registro)
 
 
 def _safe_bool_flag(val: Any) -> int:
     if isinstance(val, bool):
         return 1 if val else 0
     if isinstance(val, (int, float)):
-        return 1 if int(val) == 1 else 0
+        return 1 if math.isfinite(float(val)) and int(val) == 1 else 0
     if isinstance(val, str):
         return 1 if val.strip().lower() in ("1", "true", "yes", "si", "sí") else 0
     return 0
@@ -953,7 +1171,7 @@ def auth_google(req: GoogleAuthReq):
         raise HTTPException(status_code=401, detail="Emisor de token inválido.")
     if aud not in GOOGLE_CLIENT_IDS:
         raise HTTPException(status_code=401, detail="El token de Google no corresponde a esta app.")
-    if exp_ts and exp_ts < int(time.time()):
+    if not exp_ts or exp_ts < int(time.time()):
         raise HTTPException(status_code=401, detail="Token de Google expirado.")
     if not email or len(email) > 160 or not email_verified:
         raise HTTPException(status_code=401, detail="Tu cuenta de Google debe tener un correo verificado.")
@@ -1023,7 +1241,7 @@ def auth_google(req: GoogleAuthReq):
                 not es_admin_bool
                 and isinstance(vence_el, datetime)
                 and vence_el < datetime.now()
-                and estado != "vencido"
+                and estado in ("prueba", "activo")
             ):
                 estado = "vencido"
                 cur.execute(
@@ -1354,6 +1572,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
         if not user:
             raise HTTPException(status_code=400, detail="Clave única inválida o expirada.")
 
+        # FOR UPDATE evita que peticiones simultáneas evadan el límite de 5 intentos
         cur.execute(
             """
             SELECT id, codigo_hash, expira_en, intentos
@@ -1361,6 +1580,7 @@ def confirmar_recuperacion_password(req: ConfirmarRecuperacionReq):
             WHERE usuario_id = %s AND usado = 0
             ORDER BY id DESC
             LIMIT 1
+            FOR UPDATE
             """,
             (user["id"],),
         )
@@ -1479,7 +1699,7 @@ def obtener_estado_usuario(
             not user["es_admin"]
             and isinstance(vence_dt, datetime)
             and vence_dt < datetime.now()
-            and estado != "vencido"
+            and estado in ("prueba", "activo")
         ):
             estado = "vencido"
             cur.execute(
@@ -1600,11 +1820,15 @@ def eliminar_imagen_producto(
             "DELETE FROM fincco_producto_imagenes WHERE usuario_id = %s AND producto_sync_uuid = %s",
             (uid, sync_uuid),
         )
-        return {
+        eliminada = cur.rowcount > 0
+        payload: Dict[str, Any] = {
             "ok": True,
             "producto_sync_uuid": sync_uuid,
-            "eliminada": cur.rowcount > 0,
+            "eliminada": eliminada,
         }
+        if eliminada:
+            payload["actualizado_en_ms"] = int(time.time() * 1000)
+        return payload
 
 
 @app.get("/media/productos/{usuario_id}/{producto_sync_uuid}")
@@ -1648,7 +1872,7 @@ def obtener_imagen_producto(
 
         cache_control = (
             "public, max-age=31536000, immutable"
-            if sha256_hex.startswith(v_limpia)
+            if len(v_limpia) >= 8 and sha256_hex.startswith(v_limpia)
             else "public, max-age=300"
         )
         contenido = bytes(row["contenido"])
@@ -1695,12 +1919,19 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
     sesion = verificar_usuario(authorization)
     uid = sesion["usuario_id"]
     device_id = (req.device_id or "").strip()[:64]
-    servidor_ms = int(time.time() * 1000)
 
     aceptados: Dict[str, List[str]] = {}
     omitidos_por_conflicto: Dict[str, List[str]] = {}
 
     with db_cursor(dictionary=True) as (_, cur):
+        # Timestamp monótono por cuenta calculado dentro de la transacción
+        cur.execute(
+            "SELECT COALESCE(MAX(servidor_en_ms), 0) AS max_srv FROM fincco_sync_registros WHERE usuario_id = %s",
+            (uid,),
+        )
+        prev_max_srv = int((cur.fetchone() or {}).get("max_srv") or 0)
+        servidor_ms = max(int(time.time() * 1000), prev_max_srv + 1)
+
         for tabla, filas in req.cambios.items():
             if tabla not in TABLAS_SYNC_PERMITIDAS or not isinstance(filas, list) or not filas:
                 continue
@@ -1718,14 +1949,20 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
                 actualizado_ms = _safe_int(raw.get("actualizado_en_ms"), servidor_ms)
                 eliminado = _safe_bool_flag(raw.get("eliminado"))
 
-                registro = dict(raw)
+                registro = _sanitizar_json_valor(dict(raw))
                 registro["usuario_id"] = uid
                 registro["sync_uuid"] = sync_uuid
                 registro["eliminado"] = eliminado
                 registro["actualizado_en_ms"] = actualizado_ms
                 registro["pendiente_sync"] = 0
+                _normalizar_registro_sync(tabla, registro)
 
-                datos_json = json.dumps(registro, ensure_ascii=False, default=str)
+                datos_json = json.dumps(
+                    registro,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    default=str,
+                )
 
                 cur.execute(
                     """
@@ -1737,15 +1974,48 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
                 existente = cur.fetchone()
 
                 if not existente:
-                    cur.execute(
-                        """
-                        INSERT INTO fincco_sync_registros
-                          (usuario_id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms, device_id)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        (uid, tabla, sync_uuid, datos_json, eliminado, actualizado_ms, servidor_ms, device_id),
-                    )
-                    aceptados[tabla].append(sync_uuid)
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO fincco_sync_registros
+                              (usuario_id, tabla, sync_uuid, datos_json, eliminado, actualizado_en_ms, servidor_en_ms, device_id)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (uid, tabla, sync_uuid, datos_json, eliminado, actualizado_ms, servidor_ms, device_id),
+                        )
+                        aceptados[tabla].append(sync_uuid)
+                    except Exception as exc:
+                        if not _es_duplicate_entry(exc):
+                            raise
+                        cur.execute(
+                            """
+                            UPDATE fincco_sync_registros
+                            SET datos_json = %s,
+                                eliminado = %s,
+                                actualizado_en_ms = %s,
+                                servidor_en_ms = %s,
+                                device_id = %s
+                            WHERE usuario_id = %s
+                              AND tabla = %s
+                              AND sync_uuid = %s
+                              AND actualizado_en_ms <= %s
+                            """,
+                            (
+                                datos_json,
+                                eliminado,
+                                actualizado_ms,
+                                servidor_ms,
+                                device_id,
+                                uid,
+                                tabla,
+                                sync_uuid,
+                                actualizado_ms,
+                            ),
+                        )
+                        if cur.rowcount > 0:
+                            aceptados[tabla].append(sync_uuid)
+                        else:
+                            omitidos_por_conflicto[tabla].append(sync_uuid)
                 elif actualizado_ms >= int(existente["actualizado_en_ms"] or 0):
                     cur.execute(
                         """
@@ -1782,10 +2052,16 @@ def sync_pull(
     sesion = verificar_usuario(authorization)
     uid = sesion["usuario_id"]
     exclude = exclude_device.strip()[:64]
-    query_since = max(0, since_ms - 2000) if since_ms > 0 else 0
-    now_ms = int(time.time() * 1000)
+    query_since = max(0, since_ms - PULL_OVERLAP_MS) if since_ms > 0 else 0
 
     with db_cursor(dictionary=True) as (_, cur):
+        # Leer MAX(servidor_en_ms) antes de la consulta para evitar adelantar el cursor más allá de los datos confirmados
+        cur.execute(
+            "SELECT COALESCE(MAX(servidor_en_ms), 0) AS max_srv FROM fincco_sync_registros WHERE usuario_id = %s",
+            (uid,),
+        )
+        max_srv_db = int((cur.fetchone() or {}).get("max_srv") or 0)
+
         if after_id > 0:
             if exclude:
                 cur.execute(
@@ -1843,11 +2119,11 @@ def sync_pull(
         cursor_override_ms: Optional[int] = None
 
         # Evita bucles infinitos en clientes que solo envían since_ms (sin after_id)
-        # cuando hay >limit registros dentro de una ventana de 2000 ms.
+        # cuando hay >limit registros dentro de una ventana de PULL_OVERLAP_MS.
         if after_id == 0 and hay_mas and filas:
             orig_last_ts = int(filas[-1]["servidor_en_ms"] or 0)
             orig_last_id = int(filas[-1]["id"])
-            cutoff_ms = orig_last_ts + 2000
+            cutoff_ms = orig_last_ts + PULL_OVERLAP_MS
             extra_limit = 2500
 
             if exclude:
@@ -1934,7 +2210,7 @@ def sync_pull(
         elif hay_mas:
             cursor_ms = max_servidor_ms
         else:
-            cursor_ms = max(now_ms, max_servidor_ms)
+            cursor_ms = max(max_servidor_ms, max_srv_db)
 
         return {
             "ok": True,
@@ -2007,6 +2283,8 @@ def crear_preferencia_mp(
             detail="PRECIO_SUSCRIPCION_MXN debe ser mayor a 0.",
         )
 
+    precio_limpio = round(PRECIO_SUSCRIPCION_MXN, 2)
+
     with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT id, email, negocio FROM fincco_usuarios WHERE id = %s", (req.usuario_id,))
         user = cur.fetchone()
@@ -2018,7 +2296,7 @@ def crear_preferencia_mp(
 
         cur.execute(
             "INSERT INTO fincco_pagos (usuario_id, referencia_externa, monto, estado, creado_en) VALUES (%s, %s, %s, 'pendiente', %s)",
-            (req.usuario_id, ref, PRECIO_SUSCRIPCION_MXN, ahora),
+            (req.usuario_id, ref, precio_limpio, ahora),
         )
 
     payload = {
@@ -2027,7 +2305,7 @@ def crear_preferencia_mp(
                 "title": "Suscripción Mensual Fincco POS",
                 "quantity": 1,
                 "currency_id": "MXN",
-                "unit_price": PRECIO_SUSCRIPCION_MXN,
+                "unit_price": precio_limpio,
             }
         ],
         "payer": {"email": user["email"]},
@@ -2063,7 +2341,7 @@ def crear_preferencia_mp(
     return {
         "init_point": init_point,
         "referencia": ref,
-        "monto": PRECIO_SUSCRIPCION_MXN,
+        "monto": precio_limpio,
     }
 
 
@@ -2453,6 +2731,8 @@ def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str]
     estado_req = (req.estado_suscripcion or "").strip().lower()
     if estado_req and estado_req not in ESTADOS_SUSCRIPCION_VALIDOS:
         raise HTTPException(status_code=400, detail="Estado de suscripción inválido.")
+    if abs(req.dias_extra) > 3650:
+        raise HTTPException(status_code=400, detail="El ajuste de días debe estar entre -3650 y 3650.")
 
     with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
@@ -2566,6 +2846,8 @@ def admin_enviar_notificacion(req: NotificacionAdminReq, authorization: Optional
     mensaje = (req.mensaje or "").strip()
     if not titulo or not mensaje:
         raise HTTPException(status_code=400, detail="El título y el mensaje son obligatorios.")
+    if req.usuario_id is not None and req.usuario_id < 0:
+        raise HTTPException(status_code=400, detail="Usuario destino inválido.")
 
     destino_id = None if not req.usuario_id else req.usuario_id
     with db_cursor(dictionary=False) as (_, cur):
