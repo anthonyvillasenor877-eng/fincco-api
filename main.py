@@ -62,8 +62,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in ("1", "true", "yes", "on", "si", "sí")
 
 
-API_VERSION = "2.3.0"
+API_VERSION = "2.4.0"
 PULL_OVERLAP_MS = 2000
+MAX_TARIFA_ENVIO_CENTAVOS = 100_000_000  # $1,000,000.00 MXN
 
 MP_ACCESS_TOKEN = _env_str("MERCADOPAGO_ACCESS_TOKEN", "")
 PRECIO_SUSCRIPCION_MXN = _env_float("PRECIO_SUSCRIPCION_MXN", 199.0)
@@ -241,6 +242,57 @@ def _leer_centavos_sync(row: Dict[str, Any], col_cent: str, col_double: str) -> 
     return _a_centavos(raw_double)
 
 
+def _parsear_tarifa_envio_centavos(raw_cent: Any, raw_double: Any) -> int:
+    trae_cent = raw_cent is not None and str(raw_cent).strip() != ""
+    trae_double = raw_double is not None and str(raw_double).strip() != ""
+
+    if trae_cent:
+        val_cent = _safe_int_signed(raw_cent, -1)
+        if val_cent < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="La tarifa de envío no puede ser negativa.",
+            )
+        if val_cent > MAX_TARIFA_ENVIO_CENTAVOS:
+            raise HTTPException(
+                status_code=400,
+                detail="La tarifa de envío supera el límite permitido.",
+            )
+        if val_cent == 0 and trae_double:
+            val_d = _safe_float(raw_double, -1.0)
+            if not math.isfinite(val_d) or val_d < 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La tarifa de envío debe ser un monto válido mayor o igual a 0.",
+                )
+            if val_d > 0:
+                cent_from_d = _a_centavos(val_d)
+                if cent_from_d > MAX_TARIFA_ENVIO_CENTAVOS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="La tarifa de envío supera el límite permitido.",
+                    )
+                return cent_from_d
+        return val_cent
+
+    if trae_double:
+        val_d = _safe_float(raw_double, -1.0)
+        if not math.isfinite(val_d) or val_d < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="La tarifa de envío debe ser un monto válido mayor o igual a 0.",
+            )
+        cent_from_d = _a_centavos(val_d)
+        if cent_from_d > MAX_TARIFA_ENVIO_CENTAVOS:
+            raise HTTPException(
+                status_code=400,
+                detail="La tarifa de envío supera el límite permitido.",
+            )
+        return cent_from_d
+
+    return 0
+
+
 def _normalizar_texto(raw: str) -> str:
     sin_acentos = "".join(
         ch for ch in unicodedata.normalize("NFKD", raw or "")
@@ -391,6 +443,24 @@ def _normalizar_registro_sync(tabla: str, registro: Dict[str, Any]) -> None:
                 registro["stock_minimo"] = parsed_min if parsed_min > 0 else None
     elif tabla == "gastos_fijos":
         _normalizar_gasto_fijo_sync(registro)
+    elif tabla in ("ordenes", "ventas"):
+        trae_envio_cent = (
+            "costo_envio_centavos" in registro
+            and registro.get("costo_envio_centavos") is not None
+            and str(registro.get("costo_envio_centavos")).strip() != ""
+        )
+        trae_envio_double = (
+            "costo_envio" in registro
+            and registro.get("costo_envio") is not None
+            and str(registro.get("costo_envio")).strip() != ""
+        )
+        if trae_envio_cent or trae_envio_double:
+            envio_cent = max(
+                0,
+                _leer_centavos_sync(registro, "costo_envio_centavos", "costo_envio"),
+            )
+            registro["costo_envio_centavos"] = envio_cent
+            registro["costo_envio"] = envio_cent / 100.0
 
 
 def _safe_bool_flag(val: Any) -> int:
@@ -845,6 +915,18 @@ def init_db() -> None:
         )
 
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS fincco_config_negocio (
+                usuario_id INT PRIMARY KEY,
+                envio_activo TINYINT(1) NOT NULL DEFAULT 0,
+                tarifa_envio DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                tarifa_envio_centavos BIGINT NOT NULL DEFAULT 0,
+                actualizado_en_ms BIGINT NOT NULL DEFAULT 0,
+                actualizado_en VARCHAR(40) NOT NULL DEFAULT '',
+                FOREIGN KEY (usuario_id) REFERENCES fincco_usuarios(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS fincco_respaldos (
                 usuario_id INT PRIMARY KEY,
                 datos_json LONGTEXT NOT NULL,
@@ -1016,6 +1098,12 @@ class ConfirmarRecuperacionReq(BaseModel):
     email: str
     codigo: str
     nueva_password: str
+
+
+class ConfigEnvioReq(BaseModel):
+    envio_activo: Any = False
+    tarifa_envio: Optional[Any] = None
+    tarifa_envio_centavos: Optional[Any] = None
 
 
 class SubirImagenProductoReq(BaseModel):
@@ -1725,6 +1813,127 @@ def obtener_estado_usuario(
             "notificaciones_no_leidas": alertas["notificaciones_no_leidas"],
             "reportes_respondidos_no_leidos": alertas["reportes_respondidos_no_leidos"],
             "total_no_leidos": alertas["total_no_leidos"],
+        }
+
+
+# --- CONFIGURACIÓN DE ENVÍOS A DOMICILIO ---
+@app.get("/negocio/envio")
+def obtener_config_envio(authorization: Optional[str] = Header(None)):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+
+    with db_cursor(dictionary=True) as (_, cur):
+        cur.execute(
+            """
+            SELECT envio_activo, tarifa_envio, tarifa_envio_centavos, actualizado_en_ms, actualizado_en
+            FROM fincco_config_negocio
+            WHERE usuario_id = %s
+            """,
+            (uid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return {
+                "ok": True,
+                "usuario_id": uid,
+                "envio_activo": False,
+                "tarifa_envio": 0.0,
+                "tarifa_envio_centavos": 0,
+                "actualizado_en_ms": 0,
+                "actualizado_en": "",
+            }
+
+        activo = bool(_safe_bool_flag(row.get("envio_activo")))
+        centavos = max(0, _safe_int_signed(row.get("tarifa_envio_centavos"), 0))
+        tarifa_raw = _safe_float(row.get("tarifa_envio"), 0.0)
+        if centavos == 0 and tarifa_raw > 0:
+            centavos = _a_centavos(tarifa_raw)
+
+        return {
+            "ok": True,
+            "usuario_id": uid,
+            "envio_activo": activo,
+            "tarifa_envio": centavos / 100.0,
+            "tarifa_envio_centavos": centavos,
+            "actualizado_en_ms": int(row.get("actualizado_en_ms") or 0),
+            "actualizado_en": str(row.get("actualizado_en") or ""),
+        }
+
+
+@app.post("/negocio/envio")
+def guardar_config_envio(
+    req: ConfigEnvioReq,
+    authorization: Optional[str] = Header(None),
+):
+    sesion = verificar_usuario(authorization)
+    uid = sesion["usuario_id"]
+    activo = bool(_safe_bool_flag(req.envio_activo))
+    trae_tarifa = (
+        (req.tarifa_envio_centavos is not None and str(req.tarifa_envio_centavos).strip() != "")
+        or (req.tarifa_envio is not None and str(req.tarifa_envio).strip() != "")
+    )
+    centavos_req = (
+        _parsear_tarifa_envio_centavos(req.tarifa_envio_centavos, req.tarifa_envio)
+        if trae_tarifa
+        else None
+    )
+
+    with db_cursor(dictionary=True) as (_, cur):
+        cur.execute(
+            "SELECT id FROM fincco_usuarios WHERE id = %s FOR UPDATE",
+            (uid,),
+        )
+        if not cur.fetchone():
+            raise HTTPException(status_code=401, detail="Usuario no existe o fue eliminado.")
+
+        cur.execute(
+            """
+            SELECT tarifa_envio, tarifa_envio_centavos, actualizado_en_ms
+            FROM fincco_config_negocio
+            WHERE usuario_id = %s
+            FOR UPDATE
+            """,
+            (uid,),
+        )
+        existente = cur.fetchone()
+        prev_ms = int((existente or {}).get("actualizado_en_ms") or 0)
+        if centavos_req is not None:
+            centavos = centavos_req
+        elif existente:
+            centavos = max(0, _safe_int_signed(existente.get("tarifa_envio_centavos"), 0))
+            tarifa_prev = _safe_float(existente.get("tarifa_envio"), 0.0)
+            if centavos == 0 and tarifa_prev > 0:
+                centavos = _a_centavos(tarifa_prev)
+        else:
+            centavos = 0
+
+        tarifa_dec = centavos / 100.0
+        ahora_ms = max(int(time.time() * 1000), prev_ms + 1)
+        ahora_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+        cur.execute(
+            """
+            INSERT INTO fincco_config_negocio
+              (usuario_id, envio_activo, tarifa_envio, tarifa_envio_centavos, actualizado_en_ms, actualizado_en)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+              envio_activo = VALUES(envio_activo),
+              tarifa_envio = VALUES(tarifa_envio),
+              tarifa_envio_centavos = VALUES(tarifa_envio_centavos),
+              actualizado_en_ms = VALUES(actualizado_en_ms),
+              actualizado_en = VALUES(actualizado_en)
+            """,
+            (uid, 1 if activo else 0, tarifa_dec, centavos, ahora_ms, ahora_str),
+        )
+
+        return {
+            "ok": True,
+            "usuario_id": uid,
+            "envio_activo": activo,
+            "tarifa_envio": tarifa_dec,
+            "tarifa_envio_centavos": centavos,
+            "actualizado_en_ms": ahora_ms,
+            "actualizado_en": ahora_str,
         }
 
 
@@ -2805,6 +3014,7 @@ def admin_eliminar_usuario(req: EliminarUsuarioReq, authorization: Optional[str]
         if user["es_admin"]:
             raise HTTPException(status_code=400, detail="No se puede eliminar una cuenta de administrador.")
 
+        cur.execute("DELETE FROM fincco_config_negocio WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_producto_imagenes WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE usuario_id = %s", (req.usuario_id,))
         cur.execute("DELETE FROM fincco_sync_registros WHERE usuario_id = %s", (req.usuario_id,))
