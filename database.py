@@ -3,8 +3,16 @@ import mysql.connector
 from mysql.connector import Error
 
 
+def _env_str(name: str, default: str = "") -> str:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    limpio = raw.strip()
+    return limpio if limpio else default
+
+
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
+    raw = _env_str(name)
     if not raw:
         return default
     try:
@@ -13,15 +21,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def get_db_connection():
-    host = os.getenv("DB_HOST", "localhost").strip()
-    port = _env_int("DB_PORT", 3306)
-    user = os.getenv("DB_USER", "root").strip()
-    password = os.getenv("DB_PASSWORD", "").strip()
-    database = os.getenv("DB_NAME", "fincco_db").strip()
-    use_ssl = os.getenv("DB_SSL", "false").strip().lower() in ("1", "true", "yes")
-    ssl_ca = os.getenv("DB_SSL_CA", "").strip()
-    connect_timeout = _env_int("DB_CONNECT_TIMEOUT", 15)
+def get_db_connection(autocommit: bool = True):
+    host = _env_str("DB_HOST", "localhost")
+    port_raw = _env_int("DB_PORT", 3306)
+    port = port_raw if 1 <= port_raw <= 65535 else 3306
+    user = _env_str("DB_USER", "root")
+    password = (os.getenv("DB_PASSWORD") or "").strip()
+    database = _env_str("DB_NAME", "fincco_db")
+    use_ssl = _env_str("DB_SSL", "false").lower() in ("1", "true", "yes", "on", "si", "sí")
+    ssl_ca = _env_str("DB_SSL_CA", "")
+    connect_timeout = max(1, _env_int("DB_CONNECT_TIMEOUT", 15))
 
     try:
         kwargs = {
@@ -32,7 +41,7 @@ def get_db_connection():
             "database": database,
             "charset": "utf8mb4",
             "use_unicode": True,
-            "autocommit": True,
+            "autocommit": autocommit,
             "connection_timeout": connect_timeout,
         }
         if use_ssl:
@@ -46,7 +55,7 @@ def get_db_connection():
 
 
 def get_conn():
-    conn = get_db_connection()
+    conn = get_db_connection(autocommit=False)
     if conn is None:
         raise RuntimeError(
             "No se pudo establecer conexión con la base de datos MySQL."

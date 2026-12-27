@@ -396,8 +396,10 @@ def _normalizar_registro_sync(tabla: str, registro: Dict[str, Any]) -> None:
 def _safe_bool_flag(val: Any) -> int:
     if isinstance(val, bool):
         return 1 if val else 0
-    if isinstance(val, (int, float)):
-        return 1 if math.isfinite(float(val)) and int(val) == 1 else 0
+    if isinstance(val, int):
+        return 1 if val == 1 else 0
+    if isinstance(val, float):
+        return 1 if math.isfinite(val) and int(val) == 1 else 0
     if isinstance(val, str):
         return 1 if val.strip().lower() in ("1", "true", "yes", "si", "sí") else 0
     return 0
@@ -1222,7 +1224,8 @@ def auth_google(req: GoogleAuthReq):
             except Exception as exc:
                 if not _es_duplicate_entry(exc):
                     raise
-                cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
+                # FOR UPDATE evita leer un snapshot viejo bajo REPEATABLE READ en MySQL InnoDB
+                cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s FOR UPDATE", (email,))
                 user = cur.fetchone()
                 if not user:
                     raise
@@ -1458,8 +1461,9 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
     codigo_id: Optional[int] = None
 
     with db_cursor(dictionary=True) as (_, cur):
+        # FOR UPDATE evita que peticiones simultáneas salten el límite de 60 segundos
         cur.execute(
-            "SELECT id, nombre, email FROM fincco_usuarios WHERE email = %s",
+            "SELECT id, nombre, email FROM fincco_usuarios WHERE email = %s FOR UPDATE",
             (email,),
         )
         user = cur.fetchone()
@@ -1924,7 +1928,14 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
     omitidos_por_conflicto: Dict[str, List[str]] = {}
 
     with db_cursor(dictionary=True) as (_, cur):
-        # Timestamp monótono por cuenta calculado dentro de la transacción
+        # Serializa los push concurrentes de una misma cuenta para asegurar orden monótono (servidor_en_ms, id)
+        cur.execute(
+            "SELECT id FROM fincco_usuarios WHERE id = %s FOR UPDATE",
+            (uid,),
+        )
+        if not cur.fetchone():
+            raise HTTPException(status_code=401, detail="Usuario no existe o fue eliminado.")
+
         cur.execute(
             "SELECT COALESCE(MAX(servidor_en_ms), 0) AS max_srv FROM fincco_sync_registros WHERE usuario_id = %s",
             (uid,),
@@ -2216,7 +2227,7 @@ def sync_pull(
             "ok": True,
             "servidor_en_ms": cursor_ms,
             "hay_mas": hay_mas,
-            "next_after_id": last_id if hay_mas else 0,
+            "next_after_id": last_id if (hay_mas and cursor_override_ms is None) else 0,
             "cambios": cambios,
         }
 
@@ -2277,10 +2288,10 @@ def crear_preferencia_mp(
             status_code=503,
             detail="Falta configurar MERCADOPAGO_ACCESS_TOKEN en las variables de entorno de Render.",
         )
-    if PRECIO_SUSCRIPCION_MXN <= 0:
+    if not math.isfinite(PRECIO_SUSCRIPCION_MXN) or PRECIO_SUSCRIPCION_MXN <= 0:
         raise HTTPException(
             status_code=500,
-            detail="PRECIO_SUSCRIPCION_MXN debe ser mayor a 0.",
+            detail="PRECIO_SUSCRIPCION_MXN debe ser un número finito mayor a 0.",
         )
 
     precio_limpio = round(PRECIO_SUSCRIPCION_MXN, 2)
@@ -2291,7 +2302,7 @@ def crear_preferencia_mp(
         if not user:
             raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
-        ref = f"FINCCO-U{req.usuario_id}-{int(datetime.now().timestamp())}"
+        ref = f"FINCCO-U{req.usuario_id}-{int(time.time())}-{secrets.token_hex(3).upper()}"
         ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
 
         cur.execute(
@@ -2375,9 +2386,11 @@ def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
         return {"received": True}
 
     try:
-        monto_pagado = float(pago.get("transaction_amount") or 0)
-    except (ValueError, TypeError):
-        monto_pagado = 0.0
+        monto_pagado = Decimal(str(pago.get("transaction_amount") or 0))
+        if not monto_pagado.is_finite():
+            monto_pagado = Decimal("0")
+    except (InvalidOperation, ValueError, TypeError):
+        monto_pagado = Decimal("0")
 
     with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT * FROM fincco_pagos WHERE referencia_externa = %s", (ref,))
@@ -2385,8 +2398,13 @@ def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
         if not reg:
             return {"received": True}
 
-        if monto_pagado + 0.01 < float(reg["monto"]):
-            print(f"[MP Webhook] Monto insuficiente para {ref}: pagado={monto_pagado}, esperado={reg['monto']}")
+        try:
+            monto_esperado = Decimal(str(reg["monto"]))
+        except (InvalidOperation, ValueError, TypeError):
+            monto_esperado = Decimal("0")
+
+        if monto_pagado + Decimal("0.01") < monto_esperado:
+            print(f"[MP Webhook] Monto insuficiente para {ref}: pagado={monto_pagado}, esperado={monto_esperado}")
             return {"received": True}
 
         # Update atómico para evitar acreditar +30 días dos veces ante webhooks duplicados
@@ -2399,7 +2417,10 @@ def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
             (payment_id_str, reg["id"]),
         )
         if cur.rowcount == 1:
-            cur.execute("SELECT vence_el FROM fincco_usuarios WHERE id = %s", (reg["usuario_id"],))
+            cur.execute(
+                "SELECT vence_el FROM fincco_usuarios WHERE id = %s FOR UPDATE",
+                (reg["usuario_id"],),
+            )
             u = cur.fetchone()
             ahora = datetime.now()
             base = u["vence_el"] if u and isinstance(u.get("vence_el"), datetime) and u["vence_el"] > ahora else ahora
@@ -2736,7 +2757,7 @@ def admin_actualizar_usuario(req: EstadoUsuarioReq, authorization: Optional[str]
 
     with db_cursor(dictionary=True) as (_, cur):
         cur.execute(
-            "SELECT vence_el, estado_suscripcion, es_admin FROM fincco_usuarios WHERE id = %s",
+            "SELECT vence_el, estado_suscripcion, es_admin FROM fincco_usuarios WHERE id = %s FOR UPDATE",
             (req.usuario_id,),
         )
         u = cur.fetchone()
