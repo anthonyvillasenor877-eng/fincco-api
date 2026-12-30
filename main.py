@@ -62,7 +62,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in ("1", "true", "yes", "on", "si", "sí")
 
 
-API_VERSION = "2.4.0"
+API_VERSION = "2.5.0"
 PULL_OVERLAP_MS = 2000
 MAX_TARIFA_ENVIO_CENTAVOS = 100_000_000  # $1,000,000.00 MXN
 
@@ -91,6 +91,7 @@ BREVO_SENDER_EMAIL = _env_str("BREVO_SENDER_EMAIL", "fincco26@gmail.com").lower(
 BREVO_SENDER_NAME = _env_str("BREVO_SENDER_NAME", "Fincco")
 
 MAX_IMAGEN_BYTES = max(256 * 1024, _env_int("MAX_IMAGEN_BYTES", 5 * 1024 * 1024))
+MAX_RESPALDO_BYTES = max(1024 * 1024, _env_int("MAX_RESPALDO_BYTES", 25 * 1024 * 1024))
 
 # CORS configurable desde Render (ej. "https://tu-panel.com,https://admin.fincco.com")
 CORS_ORIGINS = [
@@ -117,6 +118,7 @@ TABLAS_SYNC_PERMITIDAS = {
     "movimientos_inventario",
     "productos_venta",
     "producto_ingredientes",
+    "combo_items",
     "ventas",
     "venta_detalles",
     "ordenes",
@@ -349,8 +351,12 @@ def _normalizar_gasto_fijo_sync(registro: Dict[str, Any]) -> None:
         registro["concepto"] = concepto if concepto else "Gasto fijo"
     if "categoria" in registro and registro.get("categoria") is not None:
         registro["categoria"] = str(registro["categoria"]).strip() or "Otro"
+    if "nota" in registro and registro.get("nota") is not None:
+        registro["nota"] = str(registro["nota"]).strip()
     if "notas" in registro and registro.get("notas") is not None:
         registro["notas"] = str(registro["notas"]).strip()
+    if "activo" in registro and registro.get("activo") is not None:
+        registro["activo"] = _safe_bool_flag(registro.get("activo"))
 
     if "dia_pago" in registro:
         raw_dia = registro.get("dia_pago")
@@ -431,8 +437,18 @@ def _normalizar_registro_sync(tabla: str, registro: Dict[str, Any]) -> None:
         registro.pop("imagen_pendiente_sync", None)
         if "imagen_path" in registro:
             path_val = str(registro.get("imagen_path") or "").strip()
-            if not _es_url_imagen_valida(path_val):
+            if path_val and not _es_url_imagen_valida(path_val):
                 registro.pop("imagen_path", None)
+            elif not path_val:
+                registro["imagen_path"] = ""
+        if "es_combo" in registro and registro.get("es_combo") is not None:
+            registro["es_combo"] = _safe_bool_flag(registro.get("es_combo"))
+    elif tabla == "combo_items":
+        if "cantidad" in registro and registro.get("cantidad") is not None:
+            registro["cantidad"] = max(0.0, _safe_float(registro.get("cantidad"), 0.0))
+        for uuid_col in ("combo_sync_uuid", "producto_sync_uuid"):
+            if uuid_col in registro and registro.get(uuid_col) is not None:
+                registro[uuid_col] = str(registro[uuid_col]).strip()[:64]
     elif tabla == "almacen":
         if "stock_minimo" in registro:
             raw_min = registro.get("stock_minimo")
@@ -444,6 +460,8 @@ def _normalizar_registro_sync(tabla: str, registro: Dict[str, Any]) -> None:
     elif tabla == "gastos_fijos":
         _normalizar_gasto_fijo_sync(registro)
     elif tabla in ("ordenes", "ventas"):
+        if "tipo_entrega" in registro and registro.get("tipo_entrega") is not None:
+            registro["tipo_entrega"] = str(registro["tipo_entrega"]).strip().lower()
         trae_envio_cent = (
             "costo_envio_centavos" in registro
             and registro.get("costo_envio_centavos") is not None
@@ -510,6 +528,9 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return hmac.compare_digest(hash_password(password, salt), stored_hash)
     except Exception:
         return False
+
+
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
 
 
 def generar_password_temporal(longitud: int = 8) -> str:
@@ -1036,19 +1057,31 @@ def init_db() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if SERVER_SESSION_SECRET == "CAMBIA_ESTA_CLAVE_EN_RENDER_2026":
-        print("AVISO DE SEGURIDAD: Configura ADMIN_SECRET_KEY en Render.")
+        print("AVISO DE SEGURIDAD: Configura ADMIN_SECRET_KEY en Render.", flush=True)
     if not REQUIRE_STRICT_AUTH:
-        print("AVISO: REQUIRE_STRICT_AUTH=0 (modo compatible). Actívalo en 1 cuando el APK envíe Bearer en todas las rutas.")
+        print(
+            "AVISO: REQUIRE_STRICT_AUTH=0 (modo compatible). Actívalo en 1 cuando el APK envíe Bearer en todas las rutas.",
+            flush=True,
+        )
     if BREVO_API_KEY:
-        print(f"Correo recuperación: Brevo HTTPS API activo (remitente: {BREVO_SENDER_EMAIL}).")
+        print(
+            f"Correo recuperación: Brevo HTTPS API activo (remitente: {BREVO_SENDER_EMAIL}).",
+            flush=True,
+        )
     elif SMTP_USER and SMTP_PASSWORD:
-        print("Correo recuperación: SMTP configurado (en plan gratuito de Render el puerto SMTP suele estar bloqueado).")
+        print(
+            "Correo recuperación: SMTP configurado (en plan gratuito de Render el puerto SMTP suele estar bloqueado).",
+            flush=True,
+        )
     else:
-        print("AVISO: Sin correo configurado (agrega BREVO_API_KEY o SMTP_USER/SMTP_PASSWORD en Render).")
+        print(
+            "AVISO: Sin correo configurado (agrega BREVO_API_KEY o SMTP_USER/SMTP_PASSWORD en Render).",
+            flush=True,
+        )
     try:
         init_db()
     except Exception as e:
-        print("Aviso al iniciar tablas MySQL:", e)
+        print(f"Aviso al iniciar tablas MySQL: {e}", flush=True)
     yield
 
 
@@ -1384,7 +1417,11 @@ def login_usuario(req: LoginReq):
         cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
         user = cur.fetchone()
 
-        if not user or not verify_password(password, user["password_hash"]):
+        if not user:
+            verify_password(password, _DUMMY_PASSWORD_HASH)
+            raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
+
+        if not verify_password(password, user["password_hash"]):
             raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
 
         # Solo el administrador puede iniciar sesión escribiendo correo y contraseña
@@ -1615,7 +1652,7 @@ def solicitar_recuperacion_password(req: SolicitarRecuperacionReq):
                     cur.execute("DELETE FROM fincco_codigos_recuperacion WHERE id = %s", (codigo_id,))
             except Exception:
                 pass
-        print(f"[Error envío correo recuperación]: {e}")
+        print(f"[Error envío correo recuperación]: {e}", flush=True)
         raise HTTPException(
             status_code=502,
             detail="No se pudo enviar el correo de recuperación. Revisa BREVO_API_KEY / BREVO_SENDER_EMAIL (o SMTP) en Render.",
@@ -2080,14 +2117,17 @@ def obtener_imagen_producto(
 
         sha256_hex = str(row["sha256"])
         etag = f'"{sha256_hex}"'
-        if _etag_coincide(if_none_match, etag, sha256_hex):
-            return Response(status_code=304, headers={"ETag": etag})
-
         cache_control = (
             "public, max-age=31536000, immutable"
             if len(v_limpia) >= 8 and sha256_hex.startswith(v_limpia)
             else "public, max-age=300"
         )
+        if _etag_coincide(if_none_match, etag, sha256_hex):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": cache_control},
+            )
+
         contenido = bytes(row["contenido"])
         return Response(
             content=contenido,
@@ -2162,7 +2202,10 @@ def sync_push(req: SyncPushReq, authorization: Optional[str] = Header(None)):
             for raw in filas:
                 if not isinstance(raw, dict):
                     continue
-                sync_uuid = str(raw.get("sync_uuid") or "").strip()[:64]
+                raw_uuid = raw.get("sync_uuid")
+                if raw_uuid is None or isinstance(raw_uuid, (bool, list, dict)):
+                    continue
+                sync_uuid = str(raw_uuid).strip()[:64]
                 if not sync_uuid:
                     continue
 
@@ -2451,6 +2494,19 @@ def guardar_respaldo(
     datos_json = req.datos_json or ""
     if not datos_json.strip():
         raise HTTPException(status_code=400, detail="El respaldo está vacío.")
+    if len(datos_json.encode("utf-8")) > MAX_RESPALDO_BYTES:
+        mb_max = round(MAX_RESPALDO_BYTES / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"El respaldo supera el tamaño máximo permitido ({mb_max} MB).",
+        )
+    try:
+        decoded = json.loads(datos_json)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="El respaldo no contiene un JSON válido.")
+    if not isinstance(decoded, dict):
+        raise HTTPException(status_code=400, detail="Formato de respaldo JSON inválido.")
+
     fecha_local = (req.fecha_local or "").strip()[:40] or datetime.now().strftime("%d/%m/%Y %H:%M")
 
     with db_cursor(dictionary=False) as (_, cur):
@@ -2613,7 +2669,26 @@ def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
             monto_esperado = Decimal("0")
 
         if monto_pagado + Decimal("0.01") < monto_esperado:
-            print(f"[MP Webhook] Monto insuficiente para {ref}: pagado={monto_pagado}, esperado={monto_esperado}")
+            print(
+                f"[MP Webhook] Monto insuficiente para {ref}: pagado={monto_pagado}, esperado={monto_esperado}",
+                flush=True,
+            )
+            return {"received": True}
+
+        # Evita acreditar dos veces si el mismo mp_payment_id ya aprobó otro registro
+        cur.execute(
+            """
+            SELECT id FROM fincco_pagos
+            WHERE mp_payment_id = %s AND estado = 'aprobado' AND id != %s
+            LIMIT 1
+            """,
+            (payment_id_str, reg["id"]),
+        )
+        if cur.fetchone():
+            print(
+                f"[MP Webhook] payment_id {payment_id_str} ya acreditado en otro registro.",
+                flush=True,
+            )
             return {"received": True}
 
         # Update atómico para evitar acreditar +30 días dos veces ante webhooks duplicados
@@ -2632,7 +2707,11 @@ def _procesar_webhook_mp(payment_id_str: str) -> Dict[str, Any]:
             )
             u = cur.fetchone()
             ahora = datetime.now()
-            base = u["vence_el"] if u and isinstance(u.get("vence_el"), datetime) and u["vence_el"] > ahora else ahora
+            base = (
+                u["vence_el"]
+                if u and isinstance(u.get("vence_el"), datetime) and u["vence_el"] > ahora
+                else ahora
+            )
             nueva_fecha = base + timedelta(days=30)
             cur.execute(
                 "UPDATE fincco_usuarios SET estado_suscripcion = 'activo', vence_el = %s WHERE id = %s",
