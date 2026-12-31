@@ -18,7 +18,7 @@ import ssl
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
-
+from urllib.parse import urlparse
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -111,6 +111,10 @@ GOOGLE_CLIENT_IDS = {
     for c in _env_str("GOOGLE_CLIENT_IDS", _env_str("GOOGLE_CLIENT_ID", "")).split(",")
     if c.strip()
 }
+
+# OAuth 2.0 tipo "Aplicación de escritorio" para Windows (solo viven en Render)
+GOOGLE_DESKTOP_CLIENT_ID = _env_str("GOOGLE_DESKTOP_CLIENT_ID", "")
+GOOGLE_DESKTOP_CLIENT_SECRET = _env_str("GOOGLE_DESKTOP_CLIENT_SECRET", "")
 
 TABLAS_SYNC_PERMITIDAS = {
     "almacen",
@@ -1114,6 +1118,13 @@ class GoogleAuthReq(BaseModel):
     negocio: Optional[str] = None
 
 
+class GoogleDesktopAuthReq(BaseModel):
+    code: str
+    redirect_uri: str
+    code_verifier: str
+    negocio: Optional[str] = None
+
+
 class ConfigurarPasswordReq(BaseModel):
     nueva_password: str
     password_actual: Optional[str] = None
@@ -1201,9 +1212,7 @@ class EliminarUsuarioReq(BaseModel):
 
 class CrearPagoReq(BaseModel):
     usuario_id: int
-
-
-# --- RUTAS GENERALES ---
+    # --- RUTAS GENERALES ---
 @app.get("/")
 def root():
     return {"status": "ok", "servicio": "Fincco SaaS API", "version": API_VERSION}
@@ -1237,30 +1246,51 @@ def obtener_config_publica():
         return {
             "whatsapp_admin": wa,
             "whatsapp_url": f"https://wa.me/{wa}",
+            "google_desktop_client_id": GOOGLE_DESKTOP_CLIENT_ID,
         }
 
 
 # --- AUTENTICACIÓN (SOLO GOOGLE PARA CLIENTES; CONTRASEÑA SOLO ADMIN) ---
-@app.post("/auth/registro")
-def registrar_usuario(req: RegistroReq):
-    raise HTTPException(
-        status_code=403,
-        detail="El registro manual está deshabilitado. Regístrate con tu cuenta de Google.",
-    )
+def _validar_redirect_uri_desktop(raw_uri: str) -> str:
+    uri = (raw_uri or "").strip()
+    if not uri or any(ch.isspace() for ch in uri):
+        raise HTTPException(status_code=400, detail="redirect_uri inválido.")
+    try:
+        parsed = urlparse(uri)
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Puerto inválido en redirect_uri.")
 
-
-@app.post("/auth/google")
-def auth_google(req: GoogleAuthReq):
-    id_token = (req.id_token or "").strip()
-    if not id_token:
-        raise HTTPException(status_code=400, detail="Token de Google vacío.")
-
-    if not GOOGLE_CLIENT_IDS:
+    if parsed.scheme.lower() != "http":
         raise HTTPException(
-            status_code=503,
-            detail="Falta configurar GOOGLE_CLIENT_IDS en las variables de entorno del servidor.",
+            status_code=400,
+            detail="redirect_uri de escritorio debe usar http en loopback local.",
         )
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(
+            status_code=400,
+            detail="redirect_uri de escritorio debe apuntar a 127.0.0.1, localhost o ::1.",
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="redirect_uri no puede incluir credenciales.",
+        )
+    if parsed.fragment:
+        raise HTTPException(
+            status_code=400,
+            detail="redirect_uri no puede incluir fragmentos.",
+        )
+    if port is None or port < 1 or port > 65535:
+        raise HTTPException(
+            status_code=400,
+            detail="redirect_uri de escritorio debe incluir un puerto válido (1-65535).",
+        )
+    return uri
 
+
+def _validar_id_token_google(id_token: str, allowed_client_ids: set) -> Dict[str, str]:
     try:
         r = requests.get(
             "https://oauth2.googleapis.com/tokeninfo",
@@ -1283,7 +1313,9 @@ def auth_google(req: GoogleAuthReq):
     email_verified = str(info.get("email_verified", "")).lower() == "true"
     email = (info.get("email") or "").strip().lower()
     google_sub = (info.get("sub") or "").strip()
-    nombre = (info.get("name") or "").strip()[:120] or (email.split("@")[0][:120] if email else "Cliente")
+    nombre = (info.get("name") or "").strip()[:120] or (
+        email.split("@")[0][:120] if email else "Cliente"
+    )
 
     try:
         exp_ts = int(info.get("exp") or 0)
@@ -1292,14 +1324,30 @@ def auth_google(req: GoogleAuthReq):
 
     if iss not in ("https://accounts.google.com", "accounts.google.com"):
         raise HTTPException(status_code=401, detail="Emisor de token inválido.")
-    if aud not in GOOGLE_CLIENT_IDS:
+    if aud not in allowed_client_ids:
         raise HTTPException(status_code=401, detail="El token de Google no corresponde a esta app.")
     if not exp_ts or exp_ts < int(time.time()):
         raise HTTPException(status_code=401, detail="Token de Google expirado.")
     if not email or len(email) > 160 or not email_verified:
-        raise HTTPException(status_code=401, detail="Tu cuenta de Google debe tener un correo verificado.")
+        raise HTTPException(
+            status_code=401,
+            detail="Tu cuenta de Google debe tener un correo verificado.",
+        )
 
-    negocio_sugerido = (req.negocio or "").strip()[:150] or "Mi Negocio"
+    return {
+        "email": email,
+        "google_sub": google_sub,
+        "nombre": nombre,
+    }
+
+
+def _iniciar_o_registrar_usuario_google(
+    email: str,
+    google_sub: str,
+    nombre: str,
+    negocio_opcional: Optional[str] = None,
+) -> Dict[str, Any]:
+    negocio_sugerido = (negocio_opcional or "").strip()[:150] or "Mi Negocio"
 
     with db_cursor(dictionary=True) as (_, cur):
         cur.execute("SELECT * FROM fincco_usuarios WHERE email = %s", (email,))
@@ -1404,6 +1452,108 @@ def auth_google(req: GoogleAuthReq):
                 "total_no_leidos": alertas["total_no_leidos"],
             },
         }
+
+
+@app.post("/auth/registro")
+def registrar_usuario(req: RegistroReq):
+    raise HTTPException(
+        status_code=403,
+        detail="El registro manual está deshabilitado. Regístrate con tu cuenta de Google.",
+    )
+
+
+@app.post("/auth/google")
+def auth_google(req: GoogleAuthReq):
+    id_token = (req.id_token or "").strip()
+    if not id_token:
+        raise HTTPException(status_code=400, detail="Token de Google vacío.")
+
+    if not GOOGLE_CLIENT_IDS:
+        raise HTTPException(
+            status_code=503,
+            detail="Falta configurar GOOGLE_CLIENT_IDS en las variables de entorno del servidor.",
+        )
+
+    datos_google = _validar_id_token_google(id_token, GOOGLE_CLIENT_IDS)
+    return _iniciar_o_registrar_usuario_google(
+        email=datos_google["email"],
+        google_sub=datos_google["google_sub"],
+        nombre=datos_google["nombre"],
+        negocio_opcional=req.negocio,
+    )
+
+
+@app.post("/auth/google/desktop")
+def auth_google_desktop(req: GoogleDesktopAuthReq):
+    if not GOOGLE_DESKTOP_CLIENT_ID or not GOOGLE_DESKTOP_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Falta configurar GOOGLE_DESKTOP_CLIENT_ID / GOOGLE_DESKTOP_CLIENT_SECRET en las variables de entorno del servidor.",
+        )
+
+    code = (req.code or "").strip()
+    code_verifier = (req.code_verifier or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Código de autorización de Google vacío.")
+    if not code_verifier:
+        raise HTTPException(status_code=400, detail="code_verifier vacío.")
+
+    redirect_uri = _validar_redirect_uri_desktop(req.redirect_uri)
+
+    try:
+        r = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GOOGLE_DESKTOP_CLIENT_ID,
+                "client_secret": GOOGLE_DESKTOP_CLIENT_SECRET,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+                "code_verifier": code_verifier,
+            },
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise HTTPException(
+            status_code=502,
+            detail="No se pudo conectar con Google para intercambiar el código de acceso.",
+        )
+
+    if r.status_code != 200:
+        detalle_google = ""
+        try:
+            err_json = r.json()
+            if isinstance(err_json, dict):
+                detalle_google = str(
+                    err_json.get("error_description") or err_json.get("error") or ""
+                ).strip()[:160]
+        except ValueError:
+            detalle_google = ""
+        print(
+            f"[Google Desktop OAuth] Error token exchange ({r.status_code}): {detalle_google or r.text[:200]}",
+            flush=True,
+        )
+        raise HTTPException(
+            status_code=401,
+            detail="No se pudo validar el código de inicio de sesión con Google. Intenta de nuevo.",
+        )
+
+    try:
+        token_data = r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Respuesta inválida de Google.")
+
+    id_token = (token_data.get("id_token") or "").strip()
+    if not id_token:
+        raise HTTPException(status_code=502, detail="Google no devolvió un id_token válido.")
+
+    datos_google = _validar_id_token_google(id_token, {GOOGLE_DESKTOP_CLIENT_ID})
+    return _iniciar_o_registrar_usuario_google(
+        email=datos_google["email"],
+        google_sub=datos_google["google_sub"],
+        nombre=datos_google["nombre"],
+        negocio_opcional=req.negocio,
+    )
 
 
 @app.post("/auth/login")
